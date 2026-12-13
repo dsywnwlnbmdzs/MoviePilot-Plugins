@@ -134,10 +134,9 @@ def account_root(root, drive, tag):
     if not root.is_absolute() or ".." in root.parts or root.is_symlink():
         raise ScopeError("Invalid local STRM root")
     drive_root = root / DRIVE_NAMES[drive]
-    result = drive_root / ("Account-" + tag)
-    if drive_root.is_symlink() or result.is_symlink():
-        raise ScopeError("Invalid account STRM directory")
-    return result
+    if drive_root.is_symlink():
+        raise ScopeError("Invalid drive STRM directory")
+    return drive_root
 
 
 def validate_origin(base, port):

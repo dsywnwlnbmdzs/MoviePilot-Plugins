@@ -74,9 +74,9 @@ def test_account_roots(registry, tmp_path):
     root = tmp_path / "strm"
     a = account_root(root, "115", providers["115"].playback_binding)
     b = account_root(root, "quark", providers["quark"].playback_binding)
-    assert a.parent.name == "Drive-115" and b.parent.name == "Drive-Quark"
+    assert a == root / "Drive-115" and b == root / "Drive-Quark"
     assert a != b
-    assert a != account_root(root, "115", binding(key, "115", "54321"))
+    assert a == account_root(root, "115", binding(key, "115", "54321"))
     root.mkdir(); (root / "Drive-115").symlink_to(tmp_path, target_is_directory=True)
     with pytest.raises(ScopeError):
         account_root(root, "115", providers["115"].playback_binding)

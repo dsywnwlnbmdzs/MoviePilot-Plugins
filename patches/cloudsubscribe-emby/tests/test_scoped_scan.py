@@ -109,3 +109,17 @@ def test_limit_and_cycle(tmp_path):
 def test_never_scan_cloud_root(tmp_path):
     with pytest.raises(ScopeError):
         run(tmp_path, {"root": listing()}, cloud_root="/")
+
+
+def test_changed_account_keeps_existing_strm(tmp_path):
+    tree = {"root": listing(item("Movie.mkv", "same-id"))}
+    result, original, _ = run(tmp_path, tree, account="100")
+    assert result.created == 1
+    output = tmp_path / "Drive-115/Movie.strm"
+    before = output.read_bytes()
+    result, replacement, _ = run(tmp_path, tree, account="200")
+    assert result.conflicts == 1 and result.created == 0
+    assert output.read_bytes() == before
+    with pytest.raises(ScopeError):
+        resolve_path(KEY, "d", before.decode().removeprefix("http://moviepilot:9527"), {"115": replacement})
+    assert list(tmp_path.rglob("*.strm")) == [output]

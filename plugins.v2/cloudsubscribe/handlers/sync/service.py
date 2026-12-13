@@ -1291,13 +1291,34 @@ class SyncHandler:
                     self._scoped_strm_key, self._scoped_route, self._cloud_drive.key,
                     self._cloud_drive.playback_binding, str(template_values.get(identifier) or "")
                 ).lstrip("/")}
-            strm_path, content = self._strm_generator.write(
-                local_root=self._local_resource_path,
-                cloud_root=self._CLOUD_MEDIA_ROOT,
-                cloud_dir=cloud_dir,
-                file_name=file_name,
-                template_values=template_values,
-            )
+                # The per-drive folder is shared by successive account bindings.
+                # Use the scanner's create-if-absent writer for transfers too.
+                from ...utils.scoped_scan import write_new
+                root = Path(self._local_resource_path).parent
+                strm_path = self._strm_generator.local_path(
+                    local_root=self._local_resource_path,
+                    cloud_root=self._CLOUD_MEDIA_ROOT,
+                    cloud_dir=cloud_dir,
+                    file_name=file_name,
+                )
+                content = self._strm_generator.render(
+                    file_name=file_name,
+                    file_path=self._strm_generator._cloud_file_path(cloud_dir, file_name),
+                    template_values=template_values,
+                )
+                outcome = write_new(root, strm_path.parent.relative_to(root).parts,
+                                    strm_path.name, content)
+                if outcome == "conflicts":
+                    logger.warning("STRM 已存在且播放绑定不同，保留原文件")
+                    return None
+            else:
+                strm_path, content = self._strm_generator.write(
+                    local_root=self._local_resource_path,
+                    cloud_root=self._CLOUD_MEDIA_ROOT,
+                    cloud_dir=cloud_dir,
+                    file_name=file_name,
+                    template_values=template_values,
+                )
             if log_success:
                 logger.debug("STRM 已生成")
             return strm_path
