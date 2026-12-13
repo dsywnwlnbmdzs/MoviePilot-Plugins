@@ -26,6 +26,7 @@ from starlette.responses import Response, StreamingResponse
 from starlette.websockets import WebSocket, WebSocketDisconnect
 from ...utils.account_strm import enabled as scoped_enabled, parse_path, ScopeError
 from ...utils.download_guard import enabled as hardened_downloads, configured_hosts
+from .emby_delete import delete_route, handle_delete
 
 _ID = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
 _PLAY = re.compile(r"/(?:emby/)?Items/([A-Za-z0-9_-]{1,128})/PlaybackInfo/?$", re.I)
@@ -120,7 +121,7 @@ def read_strm(root: Path, absolute_path: str):
 
 
 class Gateway:
-    def __init__(self, emby_origin, strm_origin, strm_port, root, route, download_hosts, *, transport=None):
+    def __init__(self, emby_origin, strm_origin, strm_port, root, route, download_hosts, *, transport=None, delete_owner=None):
         self.emby = origin(emby_origin)
         self.strm_origin = origin(strm_origin)
         self.strm_port = int(strm_port)
@@ -144,6 +145,7 @@ class Gateway:
                 raise ValueError("literal download IP forbidden")
         self.grants = OrderedDict()
         self.transport = transport  # only injected by synthetic tests
+        self.delete_owner = delete_owner
 
     def client(self):
         # Per-request clients: no cross-user cookie jar or proxy environment.
@@ -333,6 +335,10 @@ class Gateway:
         client = self.client()
         handed_off = False
         try:
+            if scoped_enabled() and self.delete_owner is not None:
+                deletion = delete_route(req.method, req.url.path)
+                if deletion is not None:
+                    return await handle_delete(self, client, req, deletion, token_and_query, read_strm)
             stream = _STREAM.fullmatch(req.url.path)
             if stream and req.method in ("GET", "HEAD"):
                 result = await self.stream_fast(client, req, stream.group(1))
@@ -514,5 +520,6 @@ def start_for(owner):
     app = Gateway(os.getenv("CS_EMBY_ORIGIN", "http://emby:8096"),
         os.getenv("CS_EMBY_STRM_ORIGIN", f"http://moviepilot:{listener.port}"), listener.port,
         os.getenv("CS_EMBY_STRM_ROOT", "/strm"), str(config.get("strm_proxy_route") or "d"),
-        configured_hosts() if hardened_downloads() else os.getenv("CS_EMBY_DOWNLOAD_HOSTS", "").split(","))
+        configured_hosts() if hardened_downloads() else os.getenv("CS_EMBY_DOWNLOAD_HOSTS", "").split(","),
+        delete_owner=owner)
     return GatewayServer(app, port)

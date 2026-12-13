@@ -109,7 +109,7 @@ class CloudSubscribe(_PluginBase):
     # 插件图标
     plugin_icon = "https://raw.githubusercontent.com/odomu/MoviePilot-Plugins/main/icons/cloud.png"
     # 插件版本
-    plugin_version = "1.7.14"
+    plugin_version = "1.7.15"
     # 插件作者
     plugin_author = "odomu"
     # 作者主页
@@ -708,9 +708,10 @@ class CloudSubscribe(_PluginBase):
         )
         from .utils.download_guard import enabled as hardened_downloads
         from .utils.account_strm import enabled as scoped_enabled
-        self._platform_delete_linkage_enabled = bool(
-            config.get("platform_delete_linkage_enabled", True)
-        ) and not hardened_downloads() and not scoped_enabled()
+        self._platform_delete_linkage_enabled = (
+            config.get("platform_delete_linkage_enabled", not scoped_enabled()) is True
+            and (scoped_enabled() or not hardened_downloads())
+        )
         if self._subscribe_handler:
             self._subscribe_handler._notify = self._notify
             self._subscribe_handler._notification_type = self._notification_type

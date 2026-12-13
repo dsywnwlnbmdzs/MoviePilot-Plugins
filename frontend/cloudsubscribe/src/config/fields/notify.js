@@ -60,7 +60,7 @@ export function createNotifySection(options) {
           {
             key: "platform_delete_linkage_enabled",
             label: "媒体库删除联动",
-            hint: "媒体库删除通知到达后，联动清理插件历史、网盘文件与本地 STRM",
+            hint: "分盘模式：开启后仅允许通过 8097 登录 Emby 的管理员主动删除单个影视文件；Webhook 只同步媒体库，不删除网盘文件",
             type: "switch",
             cols: 6,
             show: enabled("platform_media_sync_enabled"),
@@ -81,7 +81,8 @@ export function createNotifySection(options) {
             lines: [
               "上方地址为插件入口，已包含 API Token，直接复制到 Emby 的 Webhooks 插件即可",
               "Emby 请求方法选 POST，按 Emby 默认以原始 JSON 投递，无需表单 data 模式",
-              "事件勾选「媒体库新增 / 媒体库删除」；删除通知将联动清理插件历史、网盘文件与本地 STRM",
+              "事件勾选「媒体库新增 / 媒体库删除」；分盘模式下通知仅用于媒体库同步，网盘删除需通过 8097 主动操作",
+              "分盘模式保留 Emby 只读挂载；暂不支持整季、整剧、多版本或批量删除，账号和文件签名无法核实时拒绝操作",
               "source 参数必须与平台中配置的 Emby 媒体服务器名称一致",
             ],
             cols: 12,

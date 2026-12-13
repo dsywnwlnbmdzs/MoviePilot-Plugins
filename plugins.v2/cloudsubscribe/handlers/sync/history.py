@@ -103,6 +103,10 @@ class HistoryService(OwnerDelegator):
                     source_file,
                     verify_checksum=False,
                 ))
+        from ...utils.account_strm import enabled as scoped_enabled
+        if scoped_enabled() and self._cloud_drive and self._cloud_drive.playback_binding:
+            item["scoped_target_drive"] = self._cloud_drive.key
+            item["scoped_account_binding"] = self._cloud_drive.playback_binding
         item["task_types"] = self._history_task_types(item)
         return item
 
@@ -1297,6 +1301,20 @@ class HistoryService(OwnerDelegator):
             self._notify_offline_pending_changed(pending_count)
         self._delete_platform_transfer_histories([deleted])
         return deleted
+
+    def remove_scoped_recycled_history(self, drive, tag, file_id, parent, name) -> int:
+        """Remove only terminal, exact account-bound history after confirmed recycle."""
+        from ...utils.scoped_delete import history_matches
+        if not self._get_data or not self._save_data:
+            raise RuntimeError("History store unavailable")
+        with self._offline_pending_lock:
+            history = self._get_data("history") or []
+            remaining = [record for record in history
+                         if not history_matches(record, drive, tag, file_id, parent, name)]
+            count = len(history) - len(remaining)
+            if count:
+                self._save_data("history", remaining)
+        return count
 
     def delete_history_records(
             self,

@@ -15,6 +15,7 @@ from app.log import logger
 from app.schemas.types import MediaType
 
 from .media import tmdb_id_of
+from ..utils.account_strm import enabled as scoped_enabled
 
 DEFAULT_AUTO_SUBSCRIBE_USERNAME = "网盘订阅助手"
 
@@ -31,10 +32,10 @@ def apply_local_media_defaults(config):
             "strm_proxy_port": 9527,
             "strm_proxy_route": "d",
             "webhook_enabled": False,
-            "platform_delete_linkage_enabled": False,
             "enable_pt_upgrade": False,
             "enable_cloud_upgrade": False,
         })
+        config.setdefault("platform_delete_linkage_enabled", False)
     return config
 
 
@@ -161,7 +162,7 @@ class UIConfig:
             "media_server_refresh_delay": 0,
             "emby_mediainfo_enabled": False,
             "platform_media_sync_enabled": False,
-            "platform_delete_linkage_enabled": True,
+            "platform_delete_linkage_enabled": not scoped_enabled(),
             "platform_transfer_history_enabled": False,
             "timeout_enabled": True,
             "timeout_default_connect": 30,

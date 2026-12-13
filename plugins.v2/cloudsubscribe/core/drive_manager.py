@@ -210,6 +210,11 @@ class CloudDriveManager:
             )
 
     def close(self) -> None:
+        """Do not close a provider during a verified, explicit cloud mutation."""
+        with self._registration_lock:
+            self._close_registered_clients()
+
+    def _close_registered_clients(self) -> None:
         """安全释放所有网盘驱动资源。"""
         for key, client in list(self._clients.items()):
             if client and hasattr(client, "close"):
