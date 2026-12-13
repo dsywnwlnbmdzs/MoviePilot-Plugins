@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Event, RLock, Thread
 from typing import Any, Callable, Dict, Mapping, Optional, Tuple
-from urllib.parse import quote, unquote, urlparse
+from urllib.parse import quote, unquote, urlparse, parse_qs, urlsplit
 from urllib.error import HTTPError
 from urllib.request import Request
 from ...utils.download_guard import (enabled as hardened_downloads, guarded_urlopen as urlopen, validate_if_enabled, DownloadPolicyError)
@@ -57,6 +57,30 @@ def _needs_relay(download_headers: Any) -> bool:
         str(name).strip().lower() in _RELAY_AUTH_HEADERS
         for name in (download_headers or {})
     )
+
+
+def _p115_playback_user_agent(request_headers):
+    """Use the actual consumer UA, never guess a different device identity."""
+    values = [str(value) for key, value in (request_headers or {}).items()
+              if str(key).lower() == "user-agent"]
+    if len(values) != 1 or not values[0] or len(values[0]) > 1024 or any(
+            ord(c) < 32 or ord(c) == 127 or ord(c) > 255 for c in values[0]):
+        return "", "CloudSubscribe/1.0"
+    return values[0], values[0]
+
+
+def _p115_needs_relay(url, download_headers, consumer_ua):
+    """A redirect is safe only if the recipient already has every required header."""
+    headers = {str(k).lower(): str(v) for k, v in (download_headers or {}).items()}
+    flags = parse_qs(urlsplit(url).query).get("f", [])
+    if "3" in flags and not headers.get("cookie"):
+        raise ValueError("115 download cookie missing")
+    if "1" in flags or "3" in flags:
+        if "user-agent" not in headers:
+            raise ValueError("115 download user-agent missing")
+    return (any(key != "user-agent" for key in headers)
+            or ("user-agent" in headers and headers["user-agent"] != consumer_ua)
+            or not consumer_ua)
 
 
 class _RelayAbort(Exception):
@@ -804,8 +828,16 @@ class StrmProxyApi(OwnerDelegator):
         cached = _tail_cache().hit(file_key, str(method).upper(), request_headers)
         if cached is not None:
             return cached
+        scoped_115 = scoped_enabled() and drive_key == "115"
+        consumer_ua, download_ua = _p115_playback_user_agent(request_headers)
+
+        def resolve_link():
+            if scoped_115:
+                return downloader.resolve_download_link(file_item, user_agent=download_ua)
+            return downloader.resolve_download_link(file_item)
+
         try:
-            url, download_headers = downloader.resolve_download_link(file_item)
+            url, download_headers = resolve_link()
         except Exception as error:
             logger.warning(f"STRM 播放代理解析直链失败：{type(error).__name__}")
             return error_result("解析直链失败", status.HTTP_502_BAD_GATEWAY)
@@ -816,10 +848,17 @@ class StrmProxyApi(OwnerDelegator):
             validate_if_enabled(url, drive_key)
         except DownloadPolicyError:
             return error_result("网盘播放地址不在允许范围", status.HTTP_502_BAD_GATEWAY)
-        if _needs_relay(download_headers):
-            def resolver(_downloader=downloader, _item=file_item):
-                refreshed_url, refreshed_headers = _downloader.resolve_download_link(_item)
+        try:
+            needs_relay = (_p115_needs_relay(url, download_headers, consumer_ua)
+                           if scoped_115 else _needs_relay(download_headers))
+        except ValueError:
+            return error_result("115 播放授权所需请求头不完整", status.HTTP_502_BAD_GATEWAY)
+        if needs_relay:
+            def resolver():
+                refreshed_url, refreshed_headers = resolve_link()
                 validate_if_enabled(str(refreshed_url or ""), drive_key)
+                if scoped_115:
+                    _p115_needs_relay(str(refreshed_url or ""), refreshed_headers, consumer_ua)
                 return refreshed_url, refreshed_headers
             return self._relay_result(url, download_headers, method, request_headers,
                                       resolver, file_key)

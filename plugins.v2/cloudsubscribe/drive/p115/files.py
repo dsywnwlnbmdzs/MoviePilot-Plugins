@@ -140,13 +140,17 @@ class P115FileQuery:
             preserve_partial=preserve_partial,
         )
 
-    def resolve_download_link(self, file_item: CloudFile) -> tuple[str, dict]:
+    def resolve_download_link(self, file_item: CloudFile, *, user_agent=None) -> tuple[str, dict]:
         pickcode = str(file_item.playback_values.get("pickcode") or "")
         client = getattr(self.manager, "client", None)
         if not client or not pickcode:
             raise RuntimeError("115 文件缺少 pickcode 或客户端未登录")
-        value = self.manager.rate_limiter.call(client.download_url, pickcode)
-        return str(value or ""), dict(getattr(value, "headers", None) or {})
+        kwargs = {"headers": {"user-agent": user_agent}} if user_agent is not None else {}
+        value = self.manager.rate_limiter.call(client.download_url, pickcode, **kwargs)
+        headers = dict(getattr(value, "headers", None) or {})
+        if user_agent is not None and not any(str(key).lower() == "user-agent" for key in headers):
+            headers["User-Agent"] = user_agent
+        return str(value or ""), headers
 
 
 @dataclass(frozen=True)
