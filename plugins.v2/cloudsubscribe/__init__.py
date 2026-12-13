@@ -623,7 +623,7 @@ class CloudSubscribe(_PluginBase):
             "takeover_platform_downloads",
             "p115_media_path", "quark_media_path", "cloud_drive",
             "strm_proxy_enabled", "strm_generate_enabled", "local_resource_path",
-            "auto_inbox_enabled", "organize_after_transfer", "p115_transfer_path", "quark_transfer_path",
+            "auto_inbox_enabled", "auto_inbox_interval_minutes", "organize_after_transfer", "p115_transfer_path", "quark_transfer_path",
         }
         try:
             from .core.checkin_manager import get_checkin_definitions
@@ -1013,7 +1013,7 @@ class CloudSubscribe(_PluginBase):
                         reference=provider.require(CloudDriveCapability.PLAYBACK_REFERENCE),
                         provider=provider, key=key, root=local_root, cloud_root=cloud_root,
                         origin=origin, route=route, extensions=extensions, still_current=current,
-                        record_name=names.__setitem__,
+                        record_metadata=names.__setitem__,
                     )
                     try:
                         save_names(self.get_data_path(), names)

@@ -123,3 +123,18 @@ def test_changed_account_keeps_existing_strm(tmp_path):
     with pytest.raises(ScopeError):
         resolve_path(KEY, "d", before.decode().removeprefix("http://moviepilot:9527"), {"115": replacement})
     assert list(tmp_path.rglob("*.strm")) == [output]
+
+
+def test_metadata_recovers_existing_strm_and_does_not_replace_conflict(tmp_path):
+    record = {}
+    media = NS(name="Movie.mkv", id="one", is_directory=False, size=8_000_000_001)
+    tree = {"root": listing(media)}
+    result, _, _ = run(tmp_path, tree, record_metadata=record.__setitem__)
+    assert result.created == 1 and list(record.values()) == [(media.name, media.size)]
+    record.clear()
+    result, _, _ = run(tmp_path, tree, record_metadata=record.__setitem__)
+    assert result.unchanged == 1 and list(record.values()) == [(media.name, media.size)]
+    record.clear()
+    media.id = "different"
+    result, _, _ = run(tmp_path, tree, record_metadata=record.__setitem__)
+    assert result.conflicts == 1 and not record

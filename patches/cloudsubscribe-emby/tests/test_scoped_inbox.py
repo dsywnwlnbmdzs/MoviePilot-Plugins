@@ -106,3 +106,24 @@ def test_names():
 def test_offline_clear(status,ok):
     assert offline_clear({'refresh_ok':True,'tasks':[{'state':status}]})==ok
     assert not offline_clear({'refresh_ok':False,'tasks':[]})
+
+
+@pytest.mark.parametrize("value,minutes,cron", [
+    (5, 5, "*/5 * * * *"), ("10", 10, "*/10 * * * *"), (15, 15, "*/15 * * * *"),
+    (30, 30, "*/30 * * * *"), (60, 60, "0 * * * *"), (None, 5, "*/5 * * * *"),
+    (True, 5, "*/5 * * * *"), (1, 5, "*/5 * * * *"), ("bad", 5, "*/5 * * * *"),
+])
+def test_inbox_schedule_options(value, minutes, cron):
+    assert _module.inbox_interval(value) == minutes
+    assert _module.inbox_cron(value) == cron
+
+
+def test_hourly_observation_can_stabilize():
+    from types import SimpleNamespace
+    candidate = SimpleNamespace(fingerprint=("one",))
+    ready, state = _module.observe([candidate], {}, 1000, max_gap_seconds=7260)
+    assert not ready
+    ready, state = _module.observe([candidate], state, 4601, max_gap_seconds=7260)
+    assert ready == [candidate]
+    ready, state = _module.observe([candidate], state, 12000, max_gap_seconds=7260)
+    assert not ready

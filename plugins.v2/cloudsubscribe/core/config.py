@@ -141,6 +141,7 @@ class UIConfig:
             "cloud_drive": "115",
             "organize_after_transfer": True,
             "auto_inbox_enabled": False,
+            "auto_inbox_interval_minutes": 5,
             "organize_subtitles": True,
             "subtitle_traditional_to_simplified": False,
             "video_extensions": [".mkv", ".mp4", ".avi", ".iso"],
@@ -395,6 +396,8 @@ class UIConfig:
         if not isinstance(target, dict):
             return {}
         import re
+        from ..utils.scoped_inbox import inbox_interval
+        target["auto_inbox_interval_minutes"] = inbox_interval(target.get("auto_inbox_interval_minutes"))
         current_year = datetime.datetime.now().year
         current_month = datetime.datetime.now().month
 

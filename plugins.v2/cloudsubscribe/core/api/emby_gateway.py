@@ -412,7 +412,7 @@ class Gateway:
                     data = json.loads(raw)
                     changed = bool(info and await self.optimize_info(client, req, data, info.group(1), body))
                     if scoped_enabled():
-                        with name_lookup(self.media_names_dir) as lookup:
+                        with name_lookup(self.media_names_dir, include_size=True) as lookup:
                             changed = rewrite_metadata(data, origin=self.strm_origin, route=self.route,
                                 read_local=lambda path: read_strm(self.root, path), lookup=lookup) or changed
                     if changed:

@@ -79,27 +79,46 @@ def _digest(value):
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
+def media_size(value):
+    """Only positive integral byte counts supplied by a provider are known."""
+    return value if type(value) is int and 0 < value <= 2**63 - 1 else None
+
+
+def _observation(value):
+    if isinstance(value, tuple) and len(value) == 2:
+        return value[0], media_size(value[1])
+    return value, None
+
+
 def save_names(directory, names):
-    """Batch upsert observed original names. No raw signed URLs are persisted."""
+    """Upsert original names and optional byte counts keyed by reference hash."""
     if not names:
         return
     path = _index_path(directory, create=True)
     if path is None:
         raise OSError("Private media index unavailable")
     with closing(sqlite3.connect(path, timeout=3)) as db, db:
-        db.execute("CREATE TABLE IF NOT EXISTS names (ref TEXT PRIMARY KEY, name TEXT NOT NULL)")
-        db.executemany("INSERT INTO names(ref,name) VALUES (?,?) ON CONFLICT(ref) DO UPDATE SET name=excluded.name",
-                       ((_digest(value), name) for value, name in names.items()
-                        if isinstance(value, str) and safe_name(name)))
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("CREATE TABLE IF NOT EXISTS names (ref TEXT PRIMARY KEY, name TEXT NOT NULL, size_bytes INTEGER)")
+        if "size_bytes" not in {row[1] for row in db.execute("PRAGMA table_info(names)")}:
+            db.execute("ALTER TABLE names ADD COLUMN size_bytes INTEGER")
+        rows = []
+        for value, observation in names.items():
+            name, size = _observation(observation)
+            if isinstance(value, str) and safe_name(name):
+                rows.append((_digest(value), name, size))
+        db.executemany("INSERT INTO names(ref,name,size_bytes) VALUES (?,?,?) ON CONFLICT(ref) DO UPDATE SET name=excluded.name,size_bytes=excluded.size_bytes", rows)
 
 
 @contextmanager
-def name_lookup(directory):
+def name_lookup(directory, *, include_size=False):
     db = None
+    has_size = False
     try:
         path = _index_path(directory)
         if path is not None:
             db = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1)
+            has_size = "size_bytes" in {row[1] for row in db.execute("PRAGMA table_info(names)")}
     except (OSError, sqlite3.Error):
         pass
     cache = {}
@@ -109,9 +128,10 @@ def name_lookup(directory):
             name = None
             if db is not None:
                 try:
-                    row = db.execute("SELECT name FROM names WHERE ref=?", (_digest(value),)).fetchone()
+                    query = "SELECT name,size_bytes FROM names WHERE ref=?" if has_size else "SELECT name,NULL FROM names WHERE ref=?"
+                    row = db.execute(query, (_digest(value),)).fetchone()
                     if row and safe_name(row[0]):
-                        name = row[0]
+                        name = (row[0], media_size(row[1])) if include_size else row[0]
                 except sqlite3.Error:
                     pass
             cache[value] = name
@@ -148,7 +168,7 @@ def rewrite_metadata(payload, *, origin, route, read_local, lookup):
 
     def display(value, source, parent):
         drive = drive_of(value, origin, route)
-        name = lookup(value)
+        name, _ = _observation(lookup(value))
         if not safe_name(name):
             name = next((Path(p).name for p in (source.get("Path"), parent.get("Path"))
                          if isinstance(p, str) and local(p) == value and safe_name(Path(p).name)), None)
@@ -175,6 +195,13 @@ def rewrite_metadata(payload, *, origin, route, read_local, lookup):
                 path, name = display(value, source, node)
                 source["Path"] = path
                 source["Name"] = name
+                # Emby expects Size in bytes. Each version retains its own
+                # cloud size, never the byte length of the local STRM file.
+                _, size = _observation(lookup(value))
+                if size is not None:
+                    source["Size"] = size
+                    if len(sources) == 1 and node.get("Type") in {"Movie", "Episode", "Video"}:
+                        node["Size"] = size
                 if "SupportsDirectPlay" in source:
                     source["SupportsDirectPlay"] = False
                 # Never hand the private upstream HTTP headers to a client.
@@ -186,6 +213,13 @@ def rewrite_metadata(payload, *, origin, route, read_local, lookup):
                     if drive_of(source.get(field), origin, route):
                         source.pop(field, None)
                 changed = True
+        elif node.get("Type") in {"Movie", "Episode", "Video"}:
+            value = reference(node.get("Path"))
+            if value:
+                _, size = _observation(lookup(value))
+                if size is not None:
+                    node["Size"] = size
+                    changed = True
         # Other known DTO fields can also carry the same private link. Only
         # change exact managed URLs, not arbitrary titles or other HTTP media.
         for field, value in list(node.items()):

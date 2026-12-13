@@ -20,7 +20,7 @@ from ..api.media_view import save_names
 from ...utils.account_strm import DRIVE_NAMES, account_root, enabled, sign_path, validate_origin
 from ...utils.scoped_scan import write_new
 from ...utils.scoped_inbox import (InboxRejected, discover, exact_title, move_verified,
-                                  observe, offline_clear, roots, root_path, safe_name)
+                                  observe, offline_clear, roots, root_path, safe_name, inbox_interval)
 from ...utils.strm import StrmGenerator
 
 
@@ -236,7 +236,9 @@ def run_inbox(owner):
                 stats["discovered"] = len(candidates)
                 scope = (provider.playback_binding, str(inbox), str(media))
                 old = observations.get(drive)
-                ready, observed = observe(candidates, old[1] if old and old[0] == scope else {}, now)
+                interval = inbox_interval(config.get("auto_inbox_interval_minutes"))
+                ready, observed = observe(candidates, old[1] if old and old[0] == scope else {}, now,
+                                          max_gap_seconds=max(1800, interval * 120 + 60))
                 observations[drive] = (scope, observed)
                 stats["stable"] = len(ready)
                 # Cap work per provider per run; defer the remaining stable files to the next pass.
@@ -289,7 +291,7 @@ def run_inbox(owner):
                                 except Exception:
                                     refresh_needed = True
                         try:
-                            save_names(owner.get_data_path(), {value: moved.name})
+                            save_names(owner.get_data_path(), {value: (moved.name, moved.size)})
                         except Exception:
                             pass  # The normal reconciliation also rebuilds the filename index.
                         if moved.name != target_name:

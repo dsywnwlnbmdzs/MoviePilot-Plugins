@@ -95,13 +95,27 @@ def discover(reader, inbox, extensions, *, current, max_entries=3000, max_depth=
     return result
 
 
-def observe(candidates, previous, now, *, stable_seconds=300):
+def inbox_interval(value):
+    """Normalize the supported whole-minute schedules, defaulting to five."""
+    if type(value) is int and value in {5, 10, 15, 30, 60}:
+        return value
+    if isinstance(value, str) and value in {"5", "10", "15", "30", "60"}:
+        return int(value)
+    return 5
+
+
+def inbox_cron(value):
+    interval = inbox_interval(value)
+    return "0 * * * *" if interval == 60 else f"*/{interval} * * * *"
+
+
+def observe(candidates, previous, now, *, stable_seconds=300, max_gap_seconds=1800):
     """Only unchanged files seen in two complete scans at least five minutes apart."""
     ready, state = [], {}
     for candidate in candidates:
         key = candidate.fingerprint
         first, last, attempted = previous.get(key, (now, now, -1e20))
-        if now - last > 1800 or now < last:
+        if now - last > max_gap_seconds or now < last:
             first, attempted = now, -1e20
         state[key] = (first, now, attempted)
         if now - first >= stable_seconds and now - attempted >= 3600:
