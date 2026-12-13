@@ -623,6 +623,7 @@ class CloudSubscribe(_PluginBase):
             "takeover_platform_downloads",
             "p115_media_path", "quark_media_path", "cloud_drive",
             "strm_proxy_enabled", "strm_generate_enabled", "local_resource_path",
+            "auto_inbox_enabled", "organize_after_transfer", "p115_transfer_path", "quark_transfer_path",
         }
         try:
             from .core.checkin_manager import get_checkin_definitions
@@ -940,6 +941,11 @@ class CloudSubscribe(_PluginBase):
         self._cloud_drive = self._drive_manager.active_drive
         self._cross_transfer_manager = self._drive_manager.cross_transfer_manager
 
+    def run_scoped_inbox_scan(self) -> dict:
+        """Discover stable files in the configured drive staging directories."""
+        from .core.services.inbox import run_inbox
+        return run_inbox(self)
+
     def run_scoped_strm_scan(self) -> dict:
         """Scan all explicitly configured cloud media roots without mutating the cloud."""
         from .core.cloud import CloudDriveCapability
@@ -1020,8 +1026,10 @@ class CloudSubscribe(_PluginBase):
                     logger.warning(f"分盘 STRM 扫描失败：{drive} ({type(error).__name__})")
             complete = bool(results) and all(value.get("complete") is True or value.get("status") == "not_connected"
                                             for value in results.values())
+            from .core.services.inbox import refresh_scanned_emby
+            refreshed = refresh_scanned_emby(self, any(value.get("created", 0) for value in results.values()))
             return {"status": "complete" if complete and any(value.get("complete") for value in results.values())
-                    else "partial", "drives": results}
+                    else "partial", "drives": results, "emby_refresh": refreshed}
         except Exception as error:
             logger.warning(f"分盘 STRM 扫描配置无效：{type(error).__name__}")
             return {"status": "failed", "drives": results}

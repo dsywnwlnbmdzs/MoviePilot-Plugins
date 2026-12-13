@@ -62,6 +62,15 @@ export function createTransferSection(options) {
             cols: 4,
           },
           {
+            key: "auto_inbox_enabled",
+            label: "自动整理网盘转存目录",
+            type: "switch",
+            hint: "每5分钟扫描已配置的115/夸克网盘转存路径；稳定媒体同盘整理、生成STRM并通知Emby。未识别及冲突文件保留。",
+            default: false,
+            cols: 4,
+            show: enabled("organize_after_transfer"),
+          },
+          {
             key: "skip_other_season_dirs",
             label: "跳过其他季目录",
             type: "switch",

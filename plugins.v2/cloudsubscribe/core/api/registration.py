@@ -631,6 +631,14 @@ class MoviePilotRegistration(OwnerDelegator):
         services = []
         from ...utils.account_strm import enabled as scoped_enabled
         if scoped_enabled():
+            if bool((self._applied_config or {}).get("auto_inbox_enabled")):
+                services.append({
+                    "id": "CloudSubscribe_ScopedInbox",
+                    "name": "网盘转存目录自动整理",
+                    "trigger": CronTrigger.from_crontab("*/5 * * * *"),
+                    "func": self.run_scoped_inbox_scan,
+                    "kwargs": {},
+                })
             cron = os.getenv("CS_STRM_SCAN_CRON", "").strip()
             if cron:
                 if self._cron_is_valid(cron):

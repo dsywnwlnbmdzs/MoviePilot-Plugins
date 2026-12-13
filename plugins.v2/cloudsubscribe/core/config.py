@@ -140,6 +140,7 @@ class UIConfig:
             ],
             "cloud_drive": "115",
             "organize_after_transfer": True,
+            "auto_inbox_enabled": False,
             "organize_subtitles": True,
             "subtitle_traditional_to_simplified": False,
             "video_extensions": [".mkv", ".mp4", ".avi", ".iso"],
