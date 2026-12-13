@@ -24,6 +24,7 @@ import uvicorn
 from starlette.requests import Request
 from starlette.responses import Response, StreamingResponse
 from starlette.websockets import WebSocket, WebSocketDisconnect
+from ...utils.account_strm import enabled as scoped_enabled, parse_path, ScopeError
 
 _ID = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
 _PLAY = re.compile(r"/(?:emby/)?Items/([A-Za-z0-9_-]{1,128})/PlaybackInfo/?$", re.I)
@@ -153,11 +154,16 @@ class Gateway:
             p = urlsplit(value)
             if p.username or p.password or p.fragment or f"{p.scheme}://{p.netloc}" != self.strm_origin:
                 return None
-            if not re.fullmatch(rf"/{re.escape(self.route)}/[A-Za-z0-9_-]{{1,256}}", p.path):
-                return None
-            # Do not permit query parameters to override the playback identifier.
-            if p.query and not p.query.startswith("/"):
-                return None
+            if scoped_enabled():
+                if p.query:
+                    return None
+                parse_path(self.route, p.path)
+            else:
+                if not re.fullmatch(rf"/{re.escape(self.route)}/[A-Za-z0-9_-]{{1,256}}", p.path):
+                    return None
+                # Do not permit query parameters to override the playback identifier.
+                if p.query and not p.query.startswith("/"):
+                    return None
             return f"http://127.0.0.1:{self.strm_port}{p.path}"
         except (TypeError, ValueError):
             return None

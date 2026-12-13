@@ -1,0 +1,11 @@
+# Signed per-account STRM routing (candidate)
+
+Enable with CS_SCOPED_STRM=1. Only 115 and Quark currently support this profile; one connected account per provider type, no plugin clones. Transfer target selection remains unchanged.
+
+The driver manager verifies the account ID through the provider's authenticated profile API on registration (115 uid/user_id; Quark uid). Unknown or contradictory IDs fail closed for playback, without guessing from nicknames or credentials. Live provider response shapes are not yet verified. The HMAC key is created once under the plugin data directory, mode 0600, and must be backed up with the MP config. STRM contents contain a provider key, pseudonymous account tag, file reference and signature, never a raw account UID, cookie or signing key. A valid link selects its exact registered provider/account, not the active transfer target. Changing account or losing its registration blocks its old links. Same verified account and persistent key retain the same binding. Existing connections already in flight are not forcibly revoked.
+
+Configure local_resource_path=/strm and strm_base_url=http://moviepilot:9527 with the matching enabled private listener. New transfer-generated media uses /strm/Drive-115/Account-<tag>/... and /strm/Drive-Quark/Account-<tag>/..., preserving provider media-root-relative paths. The existing Emby gateway accepts signed paths. For compatibility the profile is opt-in; old unsigned STRM routes are rejected while enabled. Existing files are not modified or migrated. New signed URLs are bearer capabilities; keep the mount and raw listener private, and never publish them publicly. Do not distribute them outside the trusted media network.
+
+Until account-aware history and replacement migration is complete, linked history deletion and media deletion linkage are disabled, and automated upgrade replacement through the sync handler is disabled. This patch is not yet a full multiple-account-per-provider implementation. Full drive scan, incremental reconciliation, media library UI, same-type accounts, account identity validation against real provider responses, integration with MP/Emby, DNS/egress and other credential protections remain outstanding.
+
+Local isolated account/signature tests: 27 passed. Actual plugin hooks and real media playback still need integration testing.

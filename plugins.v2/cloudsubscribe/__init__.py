@@ -701,9 +701,10 @@ class CloudSubscribe(_PluginBase):
             config.get("platform_media_sync_enabled", False)
         )
         from .utils.download_guard import enabled as hardened_downloads
+        from .utils.account_strm import enabled as scoped_enabled
         self._platform_delete_linkage_enabled = bool(
             config.get("platform_delete_linkage_enabled", True)
-        ) and not hardened_downloads()
+        ) and not hardened_downloads() and not scoped_enabled()
         if self._subscribe_handler:
             self._subscribe_handler._notify = self._notify
             self._subscribe_handler._notification_type = self._notification_type
@@ -924,6 +925,8 @@ class CloudSubscribe(_PluginBase):
         if self._search_proxy:
             logger.info("搜索渠道已启用统一请求代理")
 
+        from .utils.account_strm import enabled as scoped_enabled, load_key
+        self._scoped_strm_key = load_key(self.get_data_path()) if scoped_enabled() else None
         self._drive_manager = CloudDriveManager(self)
         self._drive_manager.initialize()
         self._cloud_drive_registry = self._drive_manager.registry

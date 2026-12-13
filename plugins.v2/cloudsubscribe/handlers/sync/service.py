@@ -75,6 +75,8 @@ from ...core.media import (
 )
 from ...drive.scanner import get_driver_definitions
 from ...utils import StrmGenerator, StrmTemplateError
+from ...utils.account_strm import (enabled as scoped_enabled, account_root, sign_path,
+                                   validate_origin, ScopeError)
 from ...utils.cache import create_platform_ttl_cache
 from ...utils.share_expiry import (
     is_expired_share_error,
@@ -330,8 +332,9 @@ class SyncHandler:
         )
 
         self._self_heal_interval = _get_val("self_heal_interval", 10)
-        self._enable_cloud_upgrade = bool(_get_val("enable_cloud_upgrade", False))
-        self._enable_pt_upgrade = bool(_get_val("enable_pt_upgrade", False))
+        # Cross-account replacement/deletion still needs history migration.
+        self._enable_cloud_upgrade = bool(_get_val("enable_cloud_upgrade", False)) and not scoped_enabled()
+        self._enable_pt_upgrade = bool(_get_val("enable_pt_upgrade", False)) and not scoped_enabled()
         if self._enable_pt_upgrade and not self._cloud_upload:
             logger.warning("PT洗版已启用，但当前网盘不支持本地文件上传")
         upgrade_sub_ids = _get_val("upgrade_subscribe_ids", None)
@@ -348,6 +351,19 @@ class SyncHandler:
             0, int(_get_val("upgrade_size_threshold", 1024 ** 3) or 0)
         )
         self._local_resource_path = str(_get_val("local_resource_path", "") or "").strip()
+        self._scoped_route = ""
+        self._scoped_strm_key = _get_val("scoped_strm_key")
+        if scoped_enabled():
+            try:
+                if not self._local_resource_path:
+                    raise ScopeError("Missing local STRM root")
+                self._local_resource_path = str(account_root(
+                    self._local_resource_path, getattr(self._cloud_drive, "key", ""),
+                    getattr(self._cloud_drive, "playback_binding", "")
+                ))
+            except ScopeError:
+                self._local_resource_path = ""
+                logger.warning("网盘账号未确认或目录无效，已暂停该盘 STRM 与本地元数据生成")
 
         paths = cloud_transfer_paths if cloud_transfer_paths is not None else self._configured_transfer_paths(plugin)
         self._cloud_transfer_paths = {
@@ -424,7 +440,9 @@ class SyncHandler:
         )
         self._strm_generator = None
         if self._strm_generate_enabled:
-            if not self._playback_reference:
+            if scoped_enabled() and not self._local_resource_path:
+                self._strm_generate_enabled = False
+            elif not self._playback_reference:
                 logger.error(
                     "当前网盘不支持播放引用，已停止直接生成 STRM"
                 )
@@ -435,7 +453,8 @@ class SyncHandler:
                     self._strm_generator = StrmGenerator(
                         s_base_url,
                         s_template,
-                        provider_variables=self._playback_reference.template_variables,
+                        provider_variables=(("scoped_path",) if scoped_enabled()
+                                            else self._playback_reference.template_variables),
                     )
                 except StrmTemplateError as error:
                     logger.error(f"STRM 生成配置无效，已停止直接生成：{error}")
@@ -1209,6 +1228,15 @@ class SyncHandler:
             port = int(get_val("strm_proxy_port", 0) or 0)
         except (TypeError, ValueError):
             port = 0
+        if scoped_enabled():
+            if not bool(get_val("strm_proxy_enabled", False)):
+                raise StrmTemplateError("签名 STRM 需要启用私有播放监听")
+            self._scoped_route = StrmGenerator.proxy_route_segment(get_val("strm_proxy_route", ""))
+            try:
+                base = StrmGenerator.with_port(get_val("strm_base_url", StrmGenerator.DEFAULT_BASE_URL), port)
+                return validate_origin(base, port), "{base_url}/{scoped_path}"
+            except (ScopeError, ValueError) as error:
+                raise StrmTemplateError("签名 STRM 的基址或端口无效") from error
         base_url = StrmGenerator.resolve_base_url(
             get_val("strm_base_url", StrmGenerator.DEFAULT_BASE_URL), template, port
         )
@@ -1251,6 +1279,12 @@ class SyncHandler:
             return None
         template_values = self._playback_reference.reference_values(target_file)
         try:
+            if scoped_enabled():
+                identifier = self._playback_reference.proxy_identifier
+                template_values = {"scoped_path": sign_path(
+                    self._scoped_strm_key, self._scoped_route, self._cloud_drive.key,
+                    self._cloud_drive.playback_binding, str(template_values.get(identifier) or "")
+                ).lstrip("/")}
             strm_path, content = self._strm_generator.write(
                 local_root=self._local_resource_path,
                 cloud_root=self._CLOUD_MEDIA_ROOT,
@@ -1261,8 +1295,8 @@ class SyncHandler:
             if log_success:
                 logger.debug("STRM 已生成")
             return strm_path
-        except (OSError, StrmTemplateError) as error:
-            logger.error(f"生成 STRM 失败：{file_name}，原因：{error}")
+        except (OSError, StrmTemplateError, ScopeError) as error:
+            logger.error(f"生成 STRM 失败：{type(error).__name__}")
             return None
 
     def _scrape_metadata(

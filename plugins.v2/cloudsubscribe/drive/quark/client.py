@@ -412,6 +412,16 @@ class QuarkClient:
             "status_code": 200,
         }
 
+    def get_playback_account_id(self) -> str:
+        """Verify the account UID from the authenticated profile, not the nickname."""
+        from ...utils.account_strm import identity, ScopeError
+        response = self.get_user_info()
+        if not self.is_success(response) or response.get("status") not in (200, "200", 2000000, "2000000"):
+            raise ScopeError("Quark account not connected")
+        data = self.data(response)
+        members = data.get("members") or {}
+        return identity(data.get("uid"), members.get("uid"))
+
     def get_account_info(self) -> Dict[str, Any]:
         if not self.cookie:
             return {"connected": False, "error": "请填写 Cookie 或扫码登录"}

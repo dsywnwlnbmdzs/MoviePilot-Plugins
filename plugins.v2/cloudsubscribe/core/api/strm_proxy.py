@@ -23,6 +23,7 @@ from starlette import status
 
 from .. import CloudDriveCapability, CloudFile, OwnerDelegator
 from ...utils.strm import StrmGenerator
+from ...utils.account_strm import enabled as scoped_enabled, resolve_path, ScopeError
 
 
 _RELAY_CHUNK_SIZE = 4 * 1024 * 1024
@@ -762,21 +763,41 @@ class StrmProxyApi(OwnerDelegator):
 
     def handle_request(
             self, params: Mapping[str, Any], method: str = "GET",
-            request_headers: Optional[Mapping[str, str]] = None,
+            request_headers: Optional[Mapping[str, str]] = None, *,
+            scoped_path: Optional[str] = None,
     ) -> ProxyResult:
         """按参数解析文件；需要认证头的网盘走中转，其余网盘继续跳转。"""
         if not self._proxy_enabled:
             return error_result("STRM 播放代理未启用", status.HTTP_503_SERVICE_UNAVAILABLE)
-        downloader = self._file_downloader()
-        if not downloader:
-            return error_result("当前网盘不支持直链解析", status.HTTP_503_SERVICE_UNAVAILABLE)
-        file_item = self._resolve_file(params)
-        if not file_item:
-            return error_result("未找到目标文件", status.HTTP_404_NOT_FOUND)
-        drive_key = str(getattr(self, "_cloud_drive_key", "") or
-                        (getattr(self, "_applied_config", None) or {}).get("cloud_drive", ""))
+        if scoped_enabled():
+            if str(method).upper() not in {"GET", "HEAD"}:
+                return ProxyResult(status_code=405, headers={"Allow": "GET, HEAD"})
+            try:
+                provider, value = resolve_path(
+                    getattr(self, "_scoped_strm_key", None), self.route_segment(),
+                    scoped_path or "", getattr(self, "_cloud_drive_registry", None)
+                )
+                reference = provider.require(CloudDriveCapability.PLAYBACK_REFERENCE)
+                identifier = str(reference.proxy_identifier or "")
+                if identifier not in {"pickcode", "file_id"}:
+                    raise ScopeError("Unsupported playback identifier")
+                downloader = provider.require(CloudDriveCapability.FILE_DOWNLOAD)
+                file_item = CloudFile(id=value, name=value, is_directory=False,
+                                      playback_values={identifier: value})
+                drive_key = provider.key
+            except Exception:
+                return error_result("播放链接无效或对应账号未连接", status.HTTP_404_NOT_FOUND)
+        else:
+            downloader = self._file_downloader()
+            if not downloader:
+                return error_result("当前网盘不支持直链解析", status.HTTP_503_SERVICE_UNAVAILABLE)
+            file_item = self._resolve_file(params)
+            if not file_item:
+                return error_result("未找到目标文件", status.HTTP_404_NOT_FOUND)
+            drive_key = str(getattr(self, "_cloud_drive_key", "") or
+                            (getattr(self, "_applied_config", None) or {}).get("cloud_drive", ""))
+            provider = getattr(self, "_cloud_drive", None)
         # A newly registered provider/client must never reuse a previous account's tail cache.
-        provider = getattr(self, "_cloud_drive", None)
         cache_scope = getattr(provider, "playback_scope", None)
         file_key = (f"{drive_key}:{cache_scope}" if cache_scope else drive_key,
                     str(getattr(file_item, "id", "") or ""))
@@ -1119,7 +1140,12 @@ class StrmProxyServer:
                 parsed = urlparse(self.path)
                 segment = server._api.route_segment()
                 first = parsed.path.strip("/").split("/", 1)[0]
-                if first == segment:
+                if first == segment and scoped_enabled():
+                    result = server._api.handle_request(
+                        {}, method, self.headers,
+                        scoped_path=parsed.path if not parsed.query and not parsed.fragment else "",
+                    )
+                elif first == segment:
                     result = server._api.handle_request(
                         server._api.short_params(parsed.path, _query_pairs(parsed.query)),
                         method,

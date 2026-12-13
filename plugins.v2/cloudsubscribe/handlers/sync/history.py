@@ -1251,6 +1251,9 @@ class HistoryService(OwnerDelegator):
             self, identity: Dict[str, Any], delete_linked_files: bool = False
     ) -> Dict[str, Any]:
         """删除一条终态或后处理历史；显式请求时联动删除网盘文件和STRM。"""
+        from ...utils.account_strm import enabled as scoped_enabled
+        if scoped_enabled() and delete_linked_files:
+            raise RuntimeError("分盘模式尚未完成历史账号迁移，禁止关联文件删除")
         if not self._get_data or not self._save_data:
             raise RuntimeError("历史记录存储未初始化")
         if not str(identity.get("time") or "").strip() or not str(
@@ -1301,6 +1304,9 @@ class HistoryService(OwnerDelegator):
             delete_linked_files: bool = False,
     ) -> Dict[str, int]:
         """批量删除终态或后处理历史，仅进行一次读取和持久化。"""
+        from ...utils.account_strm import enabled as scoped_enabled
+        if scoped_enabled() and delete_linked_files:
+            raise RuntimeError("分盘模式尚未完成历史账号迁移，禁止关联文件删除")
         if not self._get_data or not self._save_data:
             raise RuntimeError("历史记录存储未初始化")
         target_ids = {
