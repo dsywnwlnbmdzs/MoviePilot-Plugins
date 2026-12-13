@@ -336,7 +336,8 @@ class Gateway:
         handed_off = False
         try:
             if scoped_enabled() and self.delete_owner is not None:
-                deletion = delete_route(req.method, req.url.path)
+                ids = [v for k, v in req.query_params.multi_items() if k.lower() == "ids"]
+                deletion = delete_route(req.method, req.url.path, ids)
                 if deletion is not None:
                     return await handle_delete(self, client, req, deletion, token_and_query, read_strm)
             stream = _STREAM.fullmatch(req.url.path)

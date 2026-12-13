@@ -1,10 +1,13 @@
 """Explicit single-file Emby deletion for signed, account-bound STRM files."""
 from __future__ import annotations
 
+import hashlib
 import hmac
+import json
 import os
 import re
 import stat
+import time
 from pathlib import Path, PurePosixPath
 from urllib.parse import urlsplit
 
@@ -44,6 +47,22 @@ def same_file(fd, name, original, payload):
         return False
 
 
+def audit_delete(owner, digest, phase):
+    """Private durable audit without raw identifiers, paths or credentials."""
+    path = Path(owner.get_data_path()) / "scoped-delete.jsonl"
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o077:
+            raise DeleteRejected("Invalid deletion audit file")
+        payload = (json.dumps({"time": int(time.time()), "target": digest, "phase": phase}) + "\n").encode("ascii")
+        if os.write(fd, payload) != len(payload):
+            raise OSError("Incomplete deletion audit write")
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def recycle_one(owner, root, strm_origin, route, path, expected_content):
     """Only called after the gateway authenticates a real administrator DELETE.
 
@@ -51,10 +70,11 @@ def recycle_one(owner, root, strm_origin, route, path, expected_content):
     Never delete by title, stem alone, history, a webhook or a caller's file ID.
     The scan and account-registration locks exclude regeneration and rebind.
     """
-    if not allowed(owner) or not owner._scoped_strm_scan_lock.acquire(blocking=False):
+    if not allowed(owner) or not owner._scoped_scan_lock.acquire(blocking=False):
         raise DeleteRejected("Deletion disabled or STRM scan in progress")
     fd = None
     confirmed = False
+    audit = None
     try:
         manager = owner._drive_manager
         if manager is None:
@@ -81,7 +101,7 @@ def recycle_one(owner, root, strm_origin, route, path, expected_content):
             media = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
             try:
                 original = os.fstat(media)
-                if not stat.S_ISREG(original.st_mode) or original.st_size > 8192:
+                if not stat.S_ISREG(original.st_mode) or original.st_size > 8192 or original.st_nlink != 1:
                     raise DeleteRejected("Not a regular STRM file")
                 payload = os.read(media, 8193)
             finally:
@@ -137,15 +157,32 @@ def recycle_one(owner, root, strm_origin, route, path, expected_content):
                 raise DeleteRejected("Invalid cloud file identifier")
             if not still_current() or not same_file(fd, parts[-1], original, payload):
                 raise DeleteRejected("Account, configuration or STRM changed")
+            audit = hashlib.sha256((content + "\0" + str(path)).encode("utf-8")).hexdigest()
+            audit_delete(owner, audit, "prepared")
+            if not still_current() or not same_file(fd, parts[-1], original, payload):
+                raise DeleteRejected("Account or STRM changed before cloud mutation")
             # The 115 adapter moves to recycle bin; Quark's batch adapter waits
             # for its delete task to complete. No directory or permanent delete.
             deleted = provider.require(Cap.BATCH_FILE_MUTATION).delete_files([file_id])
             if deleted != {file_id}:
                 raise DeleteRejected("Cloud recycle not confirmed; inspect before retrying")
+            # An API success is insufficient: refresh the exact directory and
+            # verify absence before removing local state or history.
+            reader.refresh_directories()
+            after_lookup = reader.resolve_directory(parent, create=False)
+            if not after_lookup.checked or after_lookup.directory_id != lookup.directory_id:
+                raise DeleteRejected("Post-delete directory could not be verified")
+            after = reader.list_directory(after_lookup.directory_id)
+            if not after.checked or any(str(entry.id) == file_id or (
+                    not entry.is_directory and str(reference.reference_values(entry).get(identifier) or "") == playback_id
+            ) for entry in after.files):
+                raise DeleteRejected("Post-delete absence not confirmed")
             confirmed = True
-            if not same_file(fd, parts[-1], original, payload):
-                raise DeleteIncomplete("Cloud recycled; STRM changed, not removed")
+            audit_delete(owner, audit, "cloud_confirmed")
+            if not still_current() or not same_file(fd, parts[-1], original, payload):
+                raise DeleteIncomplete("Cloud recycled; account or STRM changed, not removed")
             os.unlink(parts[-1], dir_fd=fd)
+            os.fsync(fd)
             # Old records do not carry a trustworthy account binding. Only
             # newly bound records can be cleared, never a filename-only match.
             try:
@@ -153,10 +190,16 @@ def recycle_one(owner, root, strm_origin, route, path, expected_content):
                     drive, tag, file_id, parent, item.name) if owner._sync_handler else 0
             except Exception:
                 history_deleted = None
+            audit_delete(owner, audit, "complete" if history_deleted is not None else "history_review")
             return {"recycled": 1, "strm_deleted": 1, "history_deleted": history_deleted}
-    except DeleteIncomplete:
-        raise
     except Exception as error:
+        if audit:
+            try:
+                audit_delete(owner, audit, "needs_review")
+            except Exception:
+                pass
+        if isinstance(error, DeleteIncomplete):
+            raise
         if confirmed:
             raise DeleteIncomplete("Cloud recycled; local cleanup incomplete") from None
         if isinstance(error, DeleteRejected):
@@ -165,7 +208,7 @@ def recycle_one(owner, root, strm_origin, route, path, expected_content):
     finally:
         if fd is not None:
             os.close(fd)
-        owner._scoped_strm_scan_lock.release()
+        owner._scoped_scan_lock.release()
 
 
 def history_matches(record, drive, tag, file_id, parent, name):

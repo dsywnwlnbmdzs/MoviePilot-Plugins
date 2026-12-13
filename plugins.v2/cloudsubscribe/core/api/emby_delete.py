@@ -4,24 +4,26 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+from pathlib import Path
 
 import httpx
 from starlette.responses import Response
 
 from ...utils.scoped_delete import allowed, recycle_one, DeleteRejected, DeleteIncomplete
 
-_ITEM = re.compile(r"/(?:emby/)?Items/([A-Za-z0-9_-]{1,128})(?:/Delete)?/?$", re.I)
-_BATCH = re.compile(r"/(?:emby/)?Items(?:/Delete)?/?$", re.I)
+_ITEM = re.compile(r"/(?:emby/)?Items/([A-Za-z0-9_-]{1,128})(/Delete)?/?$", re.I)
+_BATCH = re.compile(r"/(?:emby/)?Items(/Delete)?/?$", re.I)
+_ID = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
 logger = logging.getLogger(__name__)
 
 
-def delete_route(method, path):
-    if method == "DELETE" or (method == "POST" and path.rstrip("/").lower().endswith("/delete")):
-        if _BATCH.fullmatch(path):
-            return ""
-        match = _ITEM.fullmatch(path)
-        if match:
-            return match.group(1)
+def delete_route(method, path, ids=()):
+    batch = _BATCH.fullmatch(path)
+    if batch and ((method == "DELETE" and not batch.group(1)) or (method == "POST" and batch.group(1))):
+        return ids[0] if len(ids) == 1 and _ID.fullmatch(ids[0]) else ""
+    match = _ITEM.fullmatch(path)
+    if match and ((method == "DELETE" and not match.group(2)) or (method == "POST" and match.group(2))):
+        return match.group(1) if not ids else ""
     return None
 
 
@@ -67,6 +69,7 @@ async def handle_delete(gateway, client, req, item, token_and_query, read_strm):
     info = await gateway.get_json(client, f"/Users/{user}/Items/{item}", req, auth,
                                   (("Fields", "Path,MediaSources"),))
     if (not isinstance(info, dict) or str(info.get("Id")) != item
+            or info.get("CanDelete") is not True
             or info.get("MediaType") != "Video" or info.get("IsFolder") is True
             or info.get("Type") not in {"Movie", "Episode", "Video"}
             or not isinstance(info.get("Path"), str)):
@@ -76,8 +79,15 @@ async def handle_delete(gateway, client, req, item, token_and_query, read_strm):
     sources = info.get("MediaSources")
     if (not content or not gateway.local_url(content) or not isinstance(sources, list)
             or len(sources) != 1 or not isinstance(sources[0], dict)
-            or sources[0].get("Path") != content):
+            or sources[0].get("Path") not in {path, content}):
         return Response("Single signed STRM source could not be verified", status_code=409)
+    # Check Emby's own deletion scope as well as the authenticated user's policy.
+    delete_info = await gateway.get_json(client, f"/Items/{item}/DeleteInfo", req, auth, ())
+    paths = delete_info.get("Paths") if isinstance(delete_info, dict) else None
+    if not isinstance(paths, list) or not any(isinstance(p, str) and (
+            p == path or p.rstrip("/") == str(Path(path).parent)
+    ) for p in paths):
+        return Response("Emby deletion scope could not be verified", status_code=403)
     try:
         result = await asyncio.to_thread(recycle_one, owner, gateway.root,
                                          gateway.strm_origin, gateway.route, path, content)

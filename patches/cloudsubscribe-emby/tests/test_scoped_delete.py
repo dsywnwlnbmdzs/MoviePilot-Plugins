@@ -1,4 +1,5 @@
 import asyncio
+import json
 from pathlib import Path
 from threading import Event, Lock, RLock
 from types import SimpleNamespace as Obj
@@ -18,6 +19,7 @@ class Cloud:
         self.calls = []
         self.checked = True
         self.result = True
+        self.remove = True
         self.proxy_identifier = "pickcode" if drive == "115" else "file_id"
         self.file = Obj(id="123456" if drive == "115" else "quark-file", name="Example.mkv", is_directory=False)
         self.items = [self.file, Obj(id="unrelated", name="Example.mp4", is_directory=False)]
@@ -45,6 +47,8 @@ class Cloud:
     def delete_files(self, ids):
         self.calls.append(("delete", ids))
         self.on_delete()
+        if self.result and self.remove:
+            self.items = [entry for entry in self.items if entry.id not in ids]
         return set(ids) if self.result else set()
 
 
@@ -66,9 +70,9 @@ def fixture(tmp_path, monkeypatch, request):
     history = []
     manager = Obj(registry=registry, _registration_lock=RLock())
     owner = Obj(_enabled=True, _platform_media_sync_enabled=True, _platform_delete_linkage_enabled=True,
-                _scoped_strm_scan_lock=Lock(), _drive_manager=manager, _cloud_drive_registry=registry,
+                _scoped_scan_lock=Lock(), _drive_manager=manager, _cloud_drive_registry=registry,
                 _applied_config={"local_resource_path": str(root), mod.ROOT_KEYS[drive]: "/Library"},
-                _scoped_strm_key=key, _stop_event=Event(),
+                _scoped_strm_key=key, _stop_event=Event(), get_data_path=lambda: tmp_path,
                 _sync_handler=Obj(remove_scoped_recycled_history=lambda *args: history.append(args) or 1))
     return Obj(cloud=cloud, owner=owner, root=root, path=p, content=content, history=history, drive=drive)
 
@@ -85,6 +89,10 @@ def test_exact_single_file_recycle(fixture):
     f = fixture
     assert recycle(f) == {"recycled": 1, "strm_deleted": 1, "history_deleted": 1}
     assert not f.path.exists()
+    journal = Path(f.owner.get_data_path()) / "scoped-delete.jsonl"
+    assert journal.stat().st_mode & 0o777 == 0o600
+    assert [json.loads(line)["phase"] for line in journal.read_text().splitlines()] == ["prepared", "cloud_confirmed", "complete"]
+    assert f.content not in journal.read_text() and str(f.path) not in journal.read_text()
     assert deleted(f) == [("delete", [f.cloud.file.id])]
     assert ("resolve", "/Library/Movies", False) in f.cloud.calls
     assert f.history == [(f.drive, f.cloud.playback_binding, f.cloud.file.id, "/Library/Movies", "Example.mkv")]
@@ -101,7 +109,7 @@ def test_fail_closed(fixture, fault, tmp_path):
     if fault == "disabled":
         f.owner._platform_delete_linkage_enabled = False
     elif fault == "busy":
-        f.owner._scoped_strm_scan_lock.acquire()
+        f.owner._scoped_scan_lock.acquire()
     elif fault == "changed_account":
         f.cloud.uid = "account2"
     elif fault == "old_binding":
@@ -165,17 +173,21 @@ def test_routes():
     assert api.delete_route("POST", "/Items/123/Delete") == "123"
     assert api.delete_route("DELETE", "/Items") == ""
     assert api.delete_route("POST", "/Items/Delete") == ""
+    assert api.delete_route("POST", "/Items/Delete", ["123"]) == "123"
+    assert api.delete_route("DELETE", "/Items", ["123"]) == "123"
+    assert api.delete_route("POST", "/Items/Delete", ["123,456"]) == ""
+    assert api.delete_route("DELETE", "/Items", ["123", "456"]) == ""
     assert api.delete_route("POST", "/Items/123") is None
     assert api.delete_route("GET", "/Items/123/DeleteInfo") is None
     assert api.delete_route("DELETE", "/Items/123/Images/Primary") is None
 
 
-@pytest.mark.parametrize("fault", [None, "no_token", "no_admin", "no_permission", "two_admins", "folder", "multi_source", "batch"])
+@pytest.mark.parametrize("fault", [None, "no_token", "no_admin", "no_permission", "two_admins", "folder", "multi_source", "batch", "cannot_delete", "bad_scope"])
 def test_gateway_authorization(fixture, fault):
     f = fixture
     policy = {"IsAdministrator": True, "IsDisabled": False, "EnableContentDeletion": True, "EnableAllFolders": True}
     users = [{"Id": "admin", "Policy": policy}]
-    info = {"Id": "123", "Type": "Movie", "MediaType": "Video", "Path": str(f.path), "MediaSources": [{"Path": f.content}]}
+    info = {"Id": "123", "CanDelete": fault != "cannot_delete", "Type": "Movie", "MediaType": "Video", "Path": str(f.path), "MediaSources": [{"Path": f.content}]}
     if fault == "no_permission":
         policy["EnableContentDeletion"] = False
     if fault == "two_admins":
@@ -188,6 +200,8 @@ def test_gateway_authorization(fixture, fault):
     async def get_json(client, path, req, auth, extra):
         if path == "/Users/Query":
             return None if fault == "no_admin" else {"Items": users, "TotalRecordCount": len(users)}
+        if path == "/Items/123/DeleteInfo":
+            return {"Paths": [] if fault == "bad_scope" else [str(f.path)]}
         assert path == "/Users/admin/Items/123"
         return info
 
@@ -207,3 +221,30 @@ def test_gateway_authorization(fixture, fault):
         assert not f.path.exists()
     else:
         assert result.status_code >= 400 and f.path.exists() and not deleted(f)
+
+
+@pytest.mark.parametrize("fault", ["still_present", "unchecked_after", "account_changed_after"])
+def test_post_delete_verification_preserves_local(fixture, fault):
+    f = fixture
+    if fault == "still_present":
+        f.cloud.remove = False
+    elif fault == "unchecked_after":
+        f.cloud.on_delete = lambda: setattr(f.cloud, "checked", False)
+    else:
+        f.cloud.on_delete = lambda: setattr(f.cloud, "uid", "different")
+    with pytest.raises((mod.DeleteRejected, mod.DeleteIncomplete)):
+        recycle(f)
+    assert f.path.read_text() == f.content
+    assert not f.history
+    journal = Path(f.owner.get_data_path()) / "scoped-delete.jsonl"
+    assert json.loads(journal.read_text().splitlines()[-1])["phase"] == "needs_review"
+
+
+def test_unsafe_audit_blocks_mutation(fixture):
+    f = fixture
+    journal = Path(f.owner.get_data_path()) / "scoped-delete.jsonl"
+    journal.symlink_to(f.path)
+    with pytest.raises(mod.DeleteRejected):
+        recycle(f)
+    assert not deleted(f)
+    assert f.path.read_text() == f.content
