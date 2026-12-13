@@ -19,6 +19,25 @@ from .media import tmdb_id_of
 DEFAULT_AUTO_SUBSCRIBE_USERNAME = "网盘订阅助手"
 
 
+def apply_local_media_defaults(config):
+    """Use the deployment's shared STRM mount and private playback port."""
+    import os
+    if os.getenv("MP_HARDENED") == "1" and os.getenv("CS_SCOPED_STRM") == "1":
+        config.update({
+            "local_resource_path": "/strm",
+            "strm_generate_enabled": True,
+            "strm_base_url": "http://moviepilot:9527",
+            "strm_proxy_enabled": True,
+            "strm_proxy_port": 9527,
+            "strm_proxy_route": "d",
+            "webhook_enabled": False,
+            "platform_delete_linkage_enabled": False,
+            "enable_pt_upgrade": False,
+            "enable_cloud_upgrade": False,
+        })
+    return config
+
+
 class UIConfig:
     """提供 Vue 配置页所需的数据，不再保留旧 iframe/Vuetify 表单。"""
 
@@ -201,7 +220,7 @@ class UIConfig:
                 config.setdefault(key, val)
         except Exception as error:
             logger.debug(f"合并自描述渠道默认配置异常: {error}")
-        return config
+        return apply_local_media_defaults(config)
 
     @classmethod
     def collect_definitions_defaults(cls) -> Dict[str, Any]:
