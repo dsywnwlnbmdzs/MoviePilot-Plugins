@@ -621,6 +621,8 @@ class CloudSubscribe(_PluginBase):
             "block_start_time", "block_end_time", "block_system_subscribe",
             "platform_download_policy", "block_platform_downloads",
             "takeover_platform_downloads",
+            "p115_media_path", "quark_media_path", "cloud_drive",
+            "strm_proxy_enabled", "strm_generate_enabled", "local_resource_path",
         }
         try:
             from .core.checkin_manager import get_checkin_definitions
@@ -631,8 +633,6 @@ class CloudSubscribe(_PluginBase):
                     service_config_keys.update(defn.credential_keys)
         except Exception as error:
             logger.debug(f"动态收集服务签到配置键异常: {error}")
-        if reset_runtime or changed_keys & service_config_keys:
-            self._refresh_platform_services()
         self._install_subscribe_search_takeover()
         self._get_component(MessageRoutingHook).install()
 
@@ -646,6 +646,9 @@ class CloudSubscribe(_PluginBase):
         except Exception as error:
             self._emby_gateway_server = None
             logger.error(f"Emby gateway startup failed: {type(error).__name__}")
+        # Schedule only after the new provider registry, config and listener are ready.
+        if reset_runtime or changed_keys & service_config_keys:
+            self._refresh_platform_services()
         from app.core.plugin import PluginManager
         PluginManager().clear_plugin_agent_tools_cache()
         logger.info(
@@ -945,6 +948,10 @@ class CloudSubscribe(_PluginBase):
 
         if not scoped_enabled() or not self._enabled:
             return {"status": "disabled", "drives": {}}
+        stop_event = self._stop_event
+        listener = getattr(self, "_strm_proxy_server", None)
+        if stop_event is None or stop_event.is_set() or not listener or not listener.running:
+            return {"status": "listener_unavailable", "drives": {}}
         if not self._scoped_scan_lock.acquire(blocking=False):
             return {"status": "busy", "drives": {}}
         results = {}
@@ -981,7 +988,10 @@ class CloudSubscribe(_PluginBase):
 
                 def current(selected=provider):
                     try:
-                        return (self._enabled and self._cloud_drive_registry is registry
+                        return (self._enabled and self._stop_event is stop_event
+                                and not stop_event.is_set()
+                                and self._strm_proxy_server is listener and listener.running
+                                and self._cloud_drive_registry is registry
                                 and self._scoped_strm_key == key
                                 and registry.get(selected.key) is selected
                                 and self._applied_config == config)
@@ -1116,6 +1126,8 @@ class CloudSubscribe(_PluginBase):
 
     def stop_service(self, preserve_subscribe_queue: bool = False):
         """停止服务"""
+        if self._stop_event:
+            self._stop_event.set()
         gateway = getattr(self, "_emby_gateway_server", None)
         if gateway is not None:
             gateway.stop()
@@ -1127,8 +1139,6 @@ class CloudSubscribe(_PluginBase):
             self._sync_operation_executor = None
             if executor:
                 executor.shutdown(wait=False, cancel_futures=True)
-        if self._stop_event:
-            self._stop_event.set()
         if self._sync_tasks_lock is not None:
             with self._sync_tasks_lock:
                 for task in self._sync_tasks.values():

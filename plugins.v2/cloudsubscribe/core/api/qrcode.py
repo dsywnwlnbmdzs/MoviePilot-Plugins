@@ -155,9 +155,12 @@ class QRCodeService(OwnerDelegator):
             setattr(self, f"_{config_key}", value)
         self._persist_config_values(**credentials)
         manager = getattr(self, "_drive_manager", None)
-        if manager:
-            manager.register_provider(key)
+        registered = manager.register_provider(key) if manager else False
         self._init_handlers()
+        from ...utils.account_strm import enabled as scoped_enabled
+        if scoped_enabled() and registered and key in {"115", "quark"}:
+            # Reuse the existing host scheduler; no extra worker or listener.
+            self._refresh_platform_services()
         from .account import clear_account_cache
         from .page import clear_ui_options_cache
         clear_account_cache(f"drive:{key}")
