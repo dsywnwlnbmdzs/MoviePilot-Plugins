@@ -15,7 +15,8 @@ from threading import Event, RLock, Thread
 from typing import Any, Callable, Dict, Mapping, Optional, Tuple
 from urllib.parse import quote, unquote, urlparse
 from urllib.error import HTTPError
-from urllib.request import Request, urlopen
+from urllib.request import Request
+from ...utils.download_guard import (enabled as hardened_downloads, guarded_urlopen as urlopen, validate_if_enabled, DownloadPolicyError)
 
 from app.log import logger
 from starlette import status
@@ -116,6 +117,10 @@ class _LinkResolver:
             return False
         new_url = str(new_url or "").strip()
         if not new_url:
+            return False
+        try:
+            validate_if_enabled(new_url)
+        except DownloadPolicyError:
             return False
         self._url = new_url
         self._headers = _relay_request_headers(new_headers)
@@ -770,26 +775,34 @@ class StrmProxyApi(OwnerDelegator):
             return error_result("未找到目标文件", status.HTTP_404_NOT_FOUND)
         drive_key = str(getattr(self, "_cloud_drive_key", "") or
                         (getattr(self, "_applied_config", None) or {}).get("cloud_drive", ""))
-        file_key = (drive_key, str(getattr(file_item, "id", "") or ""))
+        # A newly registered provider/client must never reuse a previous account's tail cache.
+        provider = getattr(self, "_cloud_drive", None)
+        cache_scope = getattr(provider, "playback_scope", None)
+        file_key = (f"{drive_key}:{cache_scope}" if cache_scope else drive_key,
+                    str(getattr(file_item, "id", "") or ""))
         cached = _tail_cache().hit(file_key, str(method).upper(), request_headers)
         if cached is not None:
             return cached
         try:
             url, download_headers = downloader.resolve_download_link(file_item)
         except Exception as error:
-            logger.warning(f"STRM 播放代理解析直链失败：{file_item.name} - {error}")
-            return error_result(
-                f"解析直链失败：{error}", status.HTTP_502_BAD_GATEWAY
-            )
+            logger.warning(f"STRM 播放代理解析直链失败：{type(error).__name__}")
+            return error_result("解析直链失败", status.HTTP_502_BAD_GATEWAY)
         url = str(url or "").strip()
         if not url:
             return error_result("网盘未返回可用直链", status.HTTP_502_BAD_GATEWAY)
+        try:
+            validate_if_enabled(url, drive_key)
+        except DownloadPolicyError:
+            return error_result("网盘播放地址不在允许范围", status.HTTP_502_BAD_GATEWAY)
         if _needs_relay(download_headers):
             def resolver(_downloader=downloader, _item=file_item):
-                return _downloader.resolve_download_link(_item)
+                refreshed_url, refreshed_headers = _downloader.resolve_download_link(_item)
+                validate_if_enabled(str(refreshed_url or ""), drive_key)
+                return refreshed_url, refreshed_headers
             return self._relay_result(url, download_headers, method, request_headers,
                                       resolver, file_key)
-        logger.info(f"STRM 播放代理跳转：{file_item.name} -> {url.split('?')[0]}")
+        logger.info("STRM 播放代理返回跳转")
         return self._redirect_result(url, file_item.name, method)
 
     def _relay_result(self, url: str, download_headers: Mapping[str, str], method: str,
@@ -1160,7 +1173,8 @@ class StrmProxyServer:
                     result.upstream.close()
 
             def log_message(self, fmt: str, *args: Any) -> None:
-                logger.debug(f"STRM 播放代理：{fmt % args}")
+                if not hardened_downloads():
+                    logger.debug(f"STRM 播放代理：{fmt % args}")
 
         return _Handler
 

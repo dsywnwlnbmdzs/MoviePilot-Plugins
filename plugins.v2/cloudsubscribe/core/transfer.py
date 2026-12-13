@@ -17,6 +17,7 @@ from typing import Callable, Optional
 import requests
 from app.log import logger
 from requests.adapters import HTTPAdapter
+from ..utils.download_guard import download_session
 
 from .cloud import (
     CloudDriveCapability,
@@ -170,7 +171,7 @@ class HttpFileDownloadService:
 
     def _create_session(self) -> requests.Session:
         """复用连接的下载 session，连接池上限夹住最大活跃 socket，防止容器文件描述符耗尽。"""
-        session = requests.Session()
+        session = download_session()
         pool_size = max(4, min(self._concurrency * 2, 64))
         adapter = HTTPAdapter(
             pool_connections=pool_size,

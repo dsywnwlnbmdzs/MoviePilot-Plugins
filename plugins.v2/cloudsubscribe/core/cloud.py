@@ -1,6 +1,7 @@
 """网盘提供方能力规范与运行时注册表。"""
 
 from dataclasses import dataclass, field
+from uuid import uuid4
 from enum import Enum
 from functools import wraps
 from threading import BoundedSemaphore, local
@@ -470,6 +471,7 @@ class CloudDriveProvider:
     resource_types: FrozenSet[str] = frozenset()
     config_prefix: str = ""
     policy: CloudDrivePolicy = field(default_factory=CloudDrivePolicy)
+    playback_scope: str = field(init=False, default_factory=lambda: uuid4().hex, repr=False, compare=False)
     _io_gate: _ProviderIoGate = field(init=False, repr=False, compare=False)
     _service_proxies: Mapping[CloudDriveCapability, Any] = field(
         init=False, repr=False, compare=False

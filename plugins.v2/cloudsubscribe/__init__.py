@@ -675,7 +675,8 @@ class CloudSubscribe(_PluginBase):
         self._notification_type = self._resolve_notification_type(
             config.get("notification_type")
         )
-        self._webhook_enabled = bool(config.get("webhook_enabled", False))
+        from .utils.download_guard import enabled as hardened_downloads
+        self._webhook_enabled = bool(config.get("webhook_enabled", False)) and not hardened_downloads()
         self._webhook_url = str(config.get("webhook_url", "") or "").strip()
         self._webhook_method = str(config.get("webhook_method", "POST") or "POST").upper()
         if self._webhook_method not in {"POST", "GET"}:
@@ -699,9 +700,10 @@ class CloudSubscribe(_PluginBase):
         self._platform_media_sync_enabled = bool(
             config.get("platform_media_sync_enabled", False)
         )
+        from .utils.download_guard import enabled as hardened_downloads
         self._platform_delete_linkage_enabled = bool(
             config.get("platform_delete_linkage_enabled", True)
-        )
+        ) and not hardened_downloads()
         if self._subscribe_handler:
             self._subscribe_handler._notify = self._notify
             self._subscribe_handler._notification_type = self._notification_type
@@ -855,7 +857,8 @@ class CloudSubscribe(_PluginBase):
         self._upgrade_subscribe_ids = config.get("upgrade_subscribe_ids", []) or []
         self._self_heal_interval = int(config.get("self_heal_interval", 10))
         self._enable_cloud_upgrade = bool(config.get("enable_cloud_upgrade", False))
-        self._enable_pt_upgrade = bool(config.get("enable_pt_upgrade", False))
+        from .utils.download_guard import enabled as hardened_downloads
+        self._enable_pt_upgrade = bool(config.get("enable_pt_upgrade", False)) and not hardened_downloads()
         self._upgrade_mode = str(config.get("upgrade_mode", "largest") or "largest").strip().lower()
         if self._upgrade_mode not in {"coexist", "replace", "largest", "smallest"}:
             self._upgrade_mode = "largest"

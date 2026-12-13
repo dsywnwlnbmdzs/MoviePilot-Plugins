@@ -1259,7 +1259,7 @@ class SyncHandler:
                 template_values=template_values,
             )
             if log_success:
-                logger.debug(f"STRM 已生成：{strm_path} -> {content}")
+                logger.debug("STRM 已生成")
             return strm_path
         except (OSError, StrmTemplateError) as error:
             logger.error(f"生成 STRM 失败：{file_name}，原因：{error}")
