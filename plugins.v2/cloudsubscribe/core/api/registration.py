@@ -1,6 +1,7 @@
 """ 页面模式、API 路由、命令与定时服务注册。"""
 
 import datetime
+import os
 from typing import Any, Callable, Dict, List, Optional, Tuple, Type
 
 import pytz
@@ -628,6 +629,31 @@ class MoviePilotRegistration(OwnerDelegator):
             return []
 
         services = []
+        from ...utils.account_strm import enabled as scoped_enabled
+        if scoped_enabled():
+            cron = os.getenv("CS_STRM_SCAN_CRON", "").strip()
+            if cron:
+                if self._cron_is_valid(cron):
+                    services.append({
+                        "id": "CloudSubscribe_ScopedStrmScan",
+                        "name": "分盘 STRM 扫描",
+                        "trigger": CronTrigger.from_crontab(cron),
+                        "func": self.run_scoped_strm_scan,
+                        "kwargs": {},
+                    })
+                else:
+                    logger.warning("分盘 STRM 扫描计划无效，未注册任务")
+            if os.getenv("CS_STRM_SCAN_ON_START", "") == "1":
+                services.append({
+                    "id": "CloudSubscribe_ScopedStrmInitialScan",
+                    "name": "分盘 STRM 启动扫描",
+                    "trigger": DateTrigger(run_date=(
+                        datetime.datetime.now(tz=pytz.timezone(settings.TZ))
+                        + datetime.timedelta(seconds=20)
+                    )),
+                    "func": self.run_scoped_strm_scan,
+                    "kwargs": {},
+                })
 
         if (
                 bool(getattr(self, "_auto_subscribe_enabled", False))

@@ -123,6 +123,7 @@ class CloudSubscribe(_PluginBase):
     _scheduler: Optional[BackgroundScheduler] = None
     _offline_scheduler: Optional[BackgroundScheduler] = None
     _offline_scheduler_lock: RLock = RLock()
+    _scoped_scan_lock = Lock()
     _offline_monitor_lock: RLock = RLock()
     # 配置属性
     _enabled: bool = False
@@ -932,6 +933,80 @@ class CloudSubscribe(_PluginBase):
         self._cloud_drive_registry = self._drive_manager.registry
         self._cloud_drive = self._drive_manager.active_drive
         self._cross_transfer_manager = self._drive_manager.cross_transfer_manager
+
+    def run_scoped_strm_scan(self) -> dict:
+        """Scan all explicitly configured cloud media roots without mutating the cloud."""
+        from .core.cloud import CloudDriveCapability
+        from .utils.account_strm import enabled as scoped_enabled, DRIVE_NAMES, validate_origin
+        from .utils.scoped_scan import scan_account
+        from .utils.strm import StrmGenerator
+
+        if not scoped_enabled() or not self._enabled:
+            return {"status": "disabled", "drives": {}}
+        if not self._scoped_scan_lock.acquire(blocking=False):
+            return {"status": "busy", "drives": {}}
+        results = {}
+        try:
+            config = copy.deepcopy(self._applied_config or {})
+            registry = self._cloud_drive_registry
+            key = self._scoped_strm_key
+            if not config.get("strm_proxy_enabled") or not config.get("strm_generate_enabled", True):
+                return {"status": "disabled", "drives": {}}
+            port = int(config.get("strm_proxy_port", 0) or 0)
+            origin = validate_origin(StrmGenerator.with_port(
+                config.get("strm_base_url"), port), port)
+            route = StrmGenerator.proxy_route_segment(config.get("strm_proxy_route", ""))
+            local_root = config.get("local_resource_path") or ""
+            if not local_root:
+                return {"status": "missing_local_root", "drives": {}}
+            extensions = config.get("video_extensions") or [".mkv", ".mp4", ".avi", ".iso"]
+            if isinstance(extensions, str):
+                extensions = [value.strip() for value in extensions.split(",")]
+            roots = {"115": "p115_media_path", "quark": "quark_media_path"}
+            for drive in DRIVE_NAMES:
+                try:
+                    provider = registry.get(drive)
+                except KeyError:
+                    results[drive] = {"status": "not_connected"}
+                    continue
+                if not provider.playback_binding:
+                    results[drive] = {"status": "unverified_account"}
+                    continue
+                cloud_root = str(config.get(roots[drive]) or "").strip()
+                if not cloud_root or cloud_root == "/":
+                    results[drive] = {"status": "missing_explicit_media_root"}
+                    continue
+
+                def current(selected=provider):
+                    try:
+                        return (self._enabled and self._cloud_drive_registry is registry
+                                and self._scoped_strm_key == key
+                                and registry.get(selected.key) is selected
+                                and self._applied_config == config)
+                    except KeyError:
+                        return False
+
+                try:
+                    result = scan_account(
+                        reader=provider.require(CloudDriveCapability.DIRECTORY_READ),
+                        reference=provider.require(CloudDriveCapability.PLAYBACK_REFERENCE),
+                        provider=provider, key=key, root=local_root, cloud_root=cloud_root,
+                        origin=origin, route=route, extensions=extensions, still_current=current,
+                    )
+                    results[drive] = result.summary()
+                    logger.info(f"分盘 STRM 扫描：{drive} {results[drive]}")
+                except Exception as error:
+                    results[drive] = {"status": "failed", "error_type": type(error).__name__}
+                    logger.warning(f"分盘 STRM 扫描失败：{drive} ({type(error).__name__})")
+            complete = bool(results) and all(value.get("complete") is True or value.get("status") == "not_connected"
+                                            for value in results.values())
+            return {"status": "complete" if complete and any(value.get("complete") for value in results.values())
+                    else "partial", "drives": results}
+        except Exception as error:
+            logger.warning(f"分盘 STRM 扫描配置无效：{type(error).__name__}")
+            return {"status": "failed", "drives": results}
+        finally:
+            self._scoped_scan_lock.release()
 
     def _sync_strm_proxy_server(self) -> None:
         """按配置启动/停止播放代理监听（端口 0 表示仅使用插件路由）。"""

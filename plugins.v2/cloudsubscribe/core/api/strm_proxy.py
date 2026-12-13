@@ -1199,7 +1199,7 @@ class StrmProxyServer:
                     result.upstream.close()
 
             def log_message(self, fmt: str, *args: Any) -> None:
-                if not hardened_downloads():
+                if not hardened_downloads() and not scoped_enabled():
                     logger.debug(f"STRM 播放代理：{fmt % args}")
 
         return _Handler

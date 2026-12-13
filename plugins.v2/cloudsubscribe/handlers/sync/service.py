@@ -1280,6 +1280,12 @@ class SyncHandler:
         template_values = self._playback_reference.reference_values(target_file)
         try:
             if scoped_enabled():
+                registry = self._cloud_drive_registry
+                try:
+                    if registry.get(self._cloud_drive.key) is not self._cloud_drive:
+                        return None
+                except (AttributeError, KeyError):
+                    return None
                 identifier = self._playback_reference.proxy_identifier
                 template_values = {"scoped_path": sign_path(
                     self._scoped_strm_key, self._scoped_route, self._cloud_drive.key,

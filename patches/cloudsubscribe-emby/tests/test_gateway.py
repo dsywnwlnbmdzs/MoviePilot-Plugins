@@ -10,7 +10,9 @@ from starlette.testclient import TestClient
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "plugins.v2/cloudsubscribe/core/api"))
-from emby_gateway import Gateway, read_strm, GatewayServer
+from isolated_package import load_module
+_gateway = load_module("core.api.emby_gateway")
+Gateway, read_strm, GatewayServer = _gateway.Gateway, _gateway.read_strm, _gateway.GatewayServer
 from apply_patch import apply
 
 
@@ -220,3 +222,20 @@ def test_real_listener_and_websocket(tmp_path):
         native.stop()
         assert not native.thread.is_alive()
         if front: assert not front.thread.is_alive()
+
+
+
+def test_signed_route_accepted_only_in_scoped_mode(setup, monkeypatch):
+    from isolated_package import load_module
+    account = load_module("utils.account_strm")
+    c, s, gw, f = setup
+    key = b"x" * 32
+    tag = account.binding(key, "115", "123")
+    path = account.sign_path(key, "d", "115", tag, "ABC123")
+    value = "http://moviepilot:9527" + path
+    monkeypatch.setenv("CS_SCOPED_STRM", "1")
+    assert gw.local_url(value) == "http://127.0.0.1:9527" + path
+    assert gw.local_url(value + "?pickcode=OTHER") is None
+    assert gw.local_url("http://moviepilot:9527/d/ABC123") is None
+    monkeypatch.delenv("CS_SCOPED_STRM", raising=False)
+    assert gw.local_url(value) is None
