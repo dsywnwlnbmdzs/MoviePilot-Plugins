@@ -636,6 +636,13 @@ class CloudSubscribe(_PluginBase):
         action = "插件初始化" if reset_runtime else "插件配置已应用"
         self._applied_config = copy.deepcopy(config)
         self._sync_strm_proxy_server()
+        # Local opt-in Emby front proxy (managed by the plugin lifecycle).
+        try:
+            from .core.api.emby_gateway import start_for
+            self._emby_gateway_server = start_for(self)
+        except Exception as error:
+            self._emby_gateway_server = None
+            logger.error(f"Emby gateway startup failed: {type(error).__name__}")
         from app.core.plugin import PluginManager
         PluginManager().clear_plugin_agent_tools_cache()
         logger.info(
@@ -1026,6 +1033,10 @@ class CloudSubscribe(_PluginBase):
 
     def stop_service(self, preserve_subscribe_queue: bool = False):
         """停止服务"""
+        gateway = getattr(self, "_emby_gateway_server", None)
+        if gateway is not None:
+            gateway.stop()
+            self._emby_gateway_server = None
         self._stop_strm_proxy_server()
         if not preserve_subscribe_queue and self._subscribe_search_queue_lock is not None:
             self.cancel_pending_subscribe_searches(shutdown=True)
