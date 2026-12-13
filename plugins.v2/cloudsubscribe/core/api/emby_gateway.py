@@ -25,6 +25,7 @@ from starlette.requests import Request
 from starlette.responses import Response, StreamingResponse
 from starlette.websockets import WebSocket, WebSocketDisconnect
 from ...utils.account_strm import enabled as scoped_enabled, parse_path, ScopeError
+from ...utils.download_guard import enabled as hardened_downloads, configured_hosts
 
 _ID = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
 _PLAY = re.compile(r"/(?:emby/)?Items/([A-Za-z0-9_-]{1,128})/PlaybackInfo/?$", re.I)
@@ -513,5 +514,5 @@ def start_for(owner):
     app = Gateway(os.getenv("CS_EMBY_ORIGIN", "http://emby:8096"),
         os.getenv("CS_EMBY_STRM_ORIGIN", f"http://moviepilot:{listener.port}"), listener.port,
         os.getenv("CS_EMBY_STRM_ROOT", "/strm"), str(config.get("strm_proxy_route") or "d"),
-        os.getenv("CS_EMBY_DOWNLOAD_HOSTS", "").split(","))
+        configured_hosts() if hardened_downloads() else os.getenv("CS_EMBY_DOWNLOAD_HOSTS", "").split(","))
     return GatewayServer(app, port)

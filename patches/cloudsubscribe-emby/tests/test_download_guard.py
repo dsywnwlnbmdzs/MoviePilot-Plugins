@@ -9,6 +9,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "plugins.v2/cloudsu
 from download_guard import (
     DownloadPolicyError, GuardedDownloadSession, GuardedRedirect,
     enabled, safe_redirect_headers, validate_url, validate_if_enabled,
+    configured_hosts,
 )
 
 
@@ -87,3 +88,27 @@ def test_requests_redirect_auth():
             session.send(requests.Request("GET", "http://cdn.example.test/a").prepare())
     finally:
         session.close()
+
+
+def test_builtin_domains_are_provider_specific(monkeypatch):
+    for name in ("CS_DOWNLOAD_HOSTS", "CS_EMBY_DOWNLOAD_HOSTS", "CS_DOWNLOAD_HOSTS_115", "CS_DOWNLOAD_HOSTS_QUARK"):
+        monkeypatch.delenv(name, raising=False)
+    assert validate_url("https://dl.115cdn.net/file", "115") == "dl.115cdn.net"
+    assert validate_url("https://dl-c-zb-u.drive.quark.cn/file", "quark") == "dl-c-zb-u.drive.quark.cn"
+    assert validate_url("https://dl.115cdn.net/file") == "dl.115cdn.net"
+    for url, drive in [("https://dl.115cdn.net/file", "quark"),
+                       ("https://dl.drive.quark.cn/file", "115"),
+                       ("https://drive.quark.cn.evil.test/file", "quark"),
+                       ("https://evil.test/file", None)]:
+        with pytest.raises(DownloadPolicyError):
+            validate_url(url, drive)
+
+
+def test_provider_override_is_visible_to_relay(monkeypatch):
+    monkeypatch.delenv("CS_DOWNLOAD_HOSTS", raising=False)
+    monkeypatch.delenv("CS_EMBY_DOWNLOAD_HOSTS", raising=False)
+    monkeypatch.setenv("CS_DOWNLOAD_HOSTS_115", "cdn.example.test")
+    assert "cdn.example.test" in configured_hosts()
+    assert validate_url("https://cdn.example.test/file", "115") == "cdn.example.test"
+    with pytest.raises(DownloadPolicyError):
+        validate_url("https://dl.115cdn.net/file", "115")

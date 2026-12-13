@@ -38,12 +38,31 @@ def _hostname(value):
     raise DownloadPolicyError("Literal download IP denied")
 
 
-def configured_hosts(provider=None):
-    raw = os.getenv("CS_DOWNLOAD_HOSTS", "") or os.getenv("CS_EMBY_DOWNLOAD_HOSTS", "")
-    if provider:
-        key = re.sub(r"[^A-Z0-9_]", "_", str(provider).upper())
-        raw = os.getenv("CS_DOWNLOAD_HOSTS_" + key, "") or raw
+# Known provider domains only; additional CDN hosts require an explicit override.
+_DEFAULT_HOSTS = {
+    "115": ("115.com", "115cdn.com", "115cdn.net"),
+    "quark": ("drive.quark.cn",),
+}
+
+
+def _split_hosts(raw):
     return tuple(_hostname(h.strip()) for h in raw.split(",") if h.strip())
+
+
+def configured_hosts(provider=None):
+    raw = os.getenv("CS_DOWNLOAD_HOSTS", "").strip() or os.getenv("CS_EMBY_DOWNLOAD_HOSTS", "").strip()
+
+    def selected(drive):
+        key = re.sub(r"[^A-Z0-9_]", "_", str(drive).upper())
+        specific = os.getenv("CS_DOWNLOAD_HOSTS_" + key, "").strip()
+        if specific or raw:
+            return _split_hosts(specific or raw)
+        return _DEFAULT_HOSTS.get(str(drive).lower(), ()) if enabled() else ()
+
+    if provider:
+        return selected(provider)
+    # Relay and gateway must also recognize explicit per-provider overrides.
+    return tuple(dict.fromkeys((*_split_hosts(raw), *selected("115"), *selected("quark"))))
 
 
 def validate_url(url, provider=None):
