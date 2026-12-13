@@ -945,6 +945,7 @@ class CloudSubscribe(_PluginBase):
         from .core.cloud import CloudDriveCapability
         from .utils.account_strm import enabled as scoped_enabled, DRIVE_NAMES, validate_origin
         from .utils.scoped_scan import scan_account
+        from .core.api.media_view import save_names
         from .utils.strm import StrmGenerator
 
         if not scoped_enabled() or not self._enabled:
@@ -1000,12 +1001,18 @@ class CloudSubscribe(_PluginBase):
                         return False
 
                 try:
+                    names = {}
                     result = scan_account(
                         reader=provider.require(CloudDriveCapability.DIRECTORY_READ),
                         reference=provider.require(CloudDriveCapability.PLAYBACK_REFERENCE),
                         provider=provider, key=key, root=local_root, cloud_root=cloud_root,
                         origin=origin, route=route, extensions=extensions, still_current=current,
+                        record_name=names.__setitem__,
                     )
+                    try:
+                        save_names(self.get_data_path(), names)
+                    except Exception as error:
+                        logger.warning(f"STRM filename index update failed: {type(error).__name__}")
                     results[drive] = result.summary()
                     logger.info(f"分盘 STRM 扫描：{drive} {results[drive]}")
                 except Exception as error:

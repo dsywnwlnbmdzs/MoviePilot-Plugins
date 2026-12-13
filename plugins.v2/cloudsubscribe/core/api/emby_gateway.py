@@ -27,6 +27,7 @@ from starlette.websockets import WebSocket, WebSocketDisconnect
 from ...utils.account_strm import enabled as scoped_enabled, parse_path, ScopeError
 from ...utils.download_guard import enabled as hardened_downloads, configured_hosts
 from .emby_delete import delete_route, handle_delete
+from .media_view import catalog_route, name_lookup, rewrite_metadata, source_matches, verified_source
 
 _ID = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
 _PLAY = re.compile(r"/(?:emby/)?Items/([A-Za-z0-9_-]{1,128})/PlaybackInfo/?$", re.I)
@@ -121,7 +122,7 @@ def read_strm(root: Path, absolute_path: str):
 
 
 class Gateway:
-    def __init__(self, emby_origin, strm_origin, strm_port, root, route, download_hosts, *, transport=None, delete_owner=None):
+    def __init__(self, emby_origin, strm_origin, strm_port, root, route, download_hosts, *, transport=None, delete_owner=None, media_names_dir=None):
         self.emby = origin(emby_origin)
         self.strm_origin = origin(strm_origin)
         self.strm_port = int(strm_port)
@@ -146,6 +147,7 @@ class Gateway:
         self.grants = OrderedDict()
         self.transport = transport  # only injected by synthetic tests
         self.delete_owner = delete_owner
+        self.media_names_dir = media_names_dir
 
     def client(self):
         # Per-request clients: no cross-user cookie jar or proxy environment.
@@ -208,6 +210,13 @@ class Gateway:
                                      (("Fields", "Path,MediaSources"),))
         if not isinstance(result, dict) or str(result.get("Id")) != item or result.get("MediaType") != "Video":
             return None
+        if scoped_enabled():
+            matches = [s for s in result.get("MediaSources") or [] if isinstance(s, dict)
+                       and str(s.get("Id")) == source
+                       and str(s.get("Protocol", "")).lower() in {"http", "file"}]
+            if len(matches) != 1:
+                return None
+            return verified_source(result, matches[0], lambda path: read_strm(self.root, path), self.local_url)
         path = result.get("Path")
         if not isinstance(path, str):
             return None
@@ -248,9 +257,9 @@ class Gateway:
             if not _ID.fullmatch(sid) or str(source.get("ItemId") or item) != item:
                 continue
             value = await self.item_source(client, req, auth_query, user, item, sid)
-            if not value or source.get("Path") != value:
+            if not value or not (source_matches(source, value, lambda path: read_strm(self.root, path))
+                                 if scoped_enabled() else source.get("Path") == value):
                 continue
-            self.grant((fingerprint, item, sid), user, value)
             existing = source.get("DirectStreamUrl") or ""
             if not isinstance(existing, str):
                 continue
@@ -259,9 +268,18 @@ class Gateway:
             except ValueError:
                 continue
             keep = [(k, v) for k, v in old_query if k.lower() in {"playsessionid", "deviceid"}]
+            session = response.get("PlaySessionId")
+            if isinstance(session, str) and _ID.fullmatch(session) and not any(k.lower() == "playsessionid" for k, _ in keep):
+                keep.append(("PlaySessionId", session))
             keep.extend(auth_query)
             prefix = "/emby" if req.url.path.lower().startswith("/emby/") else ""
+            self.grant((fingerprint, item, sid), user, value)
             source["DirectStreamUrl"] = f"{prefix}/Videos/{item}/stream?" + urlencode([("MediaSourceId", sid), ("Static", "true")] + keep)
+            if scoped_enabled():
+                # Managed STRMs cannot be read directly by LAN clients.
+                # This is the same original byte stream, not a forced transcode.
+                source["SupportsDirectPlay"] = False
+                source["SupportsDirectStream"] = True
             changed = True
         return changed
 
@@ -286,11 +304,21 @@ class Gateway:
         info = await self.get_json(client, f"/Items/{item}/PlaybackInfo", req, auth_query,
                                    (("UserId", user), ("MediaSourceId", sid)))
         if not isinstance(info, dict) or not any(isinstance(s, dict) and str(s.get("Id")) == sid
-                and s.get("Path") == current and not s.get("IsInfiniteStream") and not s.get("RequiresOpening")
+                and (source_matches(s, current, lambda path: read_strm(self.root, path))
+                     if scoped_enabled() else s.get("Path") == current)
+                and (s.get("SupportsDirectPlay") or s.get("SupportsDirectStream"))
+                and not s.get("IsInfiniteStream") and not s.get("RequiresOpening")
                 for s in info.get("MediaSources") or []):
             return Response(status_code=403)
         target = self.local_url(current)
         headers = [(k, v) for k, v in req.headers.raw if k.lower() in {b"range", b"if-range", b"user-agent"}]
+        header_auth = any(k.lower() in {b"authorization", b"cookie", b"x-emby-token",
+            b"x-mediabrowser-token", b"x-emby-authorization", b"x-api-key",
+            b"proxy-authorization"} for k, _ in req.headers.raw)
+        if scoped_enabled() and header_auth:
+            # The private loopback STRM listener preserves provider headers;
+            # no Emby credentials or client-supplied relay header are forwarded.
+            headers.append((b"x-cs-internal-relay", b"1"))
         # Do not share an Emby cookie jar with the STRM endpoint.
         local_client = self.client()
         try:
@@ -306,7 +334,9 @@ class Gateway:
                 return Response("Unapproved download destination", status_code=502)
             # Clients may retain custom authentication headers across redirects.
             # Do not issue a cross-origin 302 for header-authenticated requests.
-            if any(k.lower() in {b"authorization", b"cookie", b"x-emby-token", b"x-mediabrowser-token", b"x-emby-authorization", b"x-api-key", b"proxy-authorization"} for k, _ in req.headers.raw):
+            if header_auth:
+                if scoped_enabled():
+                    return Response("Private relay unavailable", status_code=502)
                 return None
             return Response(status_code=302, headers={"Location": location, "Cache-Control": "private, no-store", "Referrer-Policy": "no-referrer"})
         allowed = {b"content-type", b"content-length", b"content-range", b"accept-ranges", b"etag", b"last-modified", b"content-encoding"}
@@ -347,13 +377,17 @@ class Gateway:
                     handed_off = isinstance(result, StreamingResponse)
                     return result
             info = _PLAY.fullmatch(req.url.path) if req.method in ("GET", "POST") else None
+            catalog = scoped_enabled() and catalog_route(req.method, req.url.path)
+            rewrite_json = bool(info or catalog)
             headers = clean_headers(req.headers.raw, request=True)
             # Never trust a client-supplied forwarding chain.
             if req.client:
                 headers += [(b"x-forwarded-for", req.client.host.encode("ascii")), (b"x-forwarded-proto", req.url.scheme.encode("ascii"))]
-            # Force identity encoding for the bounded JSON rewrite only.
+            # Request fresh identity-encoded metadata; old ETags can retain
+            # the private URL in clients' cached responses.
+            if rewrite_json:
+                headers = [(k, v) for k, v in headers if k not in {b"accept-encoding", b"if-none-match", b"if-modified-since"}] + [(b"accept-encoding", b"identity")]
             if info:
-                headers = [(k, v) for k, v in headers if k != b"accept-encoding"] + [(b"accept-encoding", b"identity")]
                 body = bytearray()
                 async for chunk in req.stream():
                     body.extend(chunk)
@@ -366,20 +400,26 @@ class Gateway:
             query = req.scope.get("query_string", b"").decode("ascii")
             target = self.emby + raw_path + ("?" + query if query else "")
             upstream = await client.send(client.build_request(req.method, target, headers=headers, content=body), stream=True)
-            if info and upstream.status_code == 200 and "json" in upstream.headers.get("content-type", "").lower() and upstream.headers.get("content-encoding", "identity") == "identity":
+            if rewrite_json and upstream.status_code == 200 and "json" in upstream.headers.get("content-type", "").lower():
                 raw = bytearray()
                 async for chunk in upstream.aiter_bytes():
                     raw.extend(chunk)
-                    if len(raw) > _MAX_JSON:
+                    if len(raw) > (_MAX_JSON * 4 if catalog and not info else _MAX_JSON):
                         await upstream.aclose()
                         return Response(status_code=502)
                 await upstream.aclose()
                 try:
                     data = json.loads(raw)
-                    if await self.optimize_info(client, req, data, info.group(1), body):
+                    changed = bool(info and await self.optimize_info(client, req, data, info.group(1), body))
+                    if scoped_enabled():
+                        with name_lookup(self.media_names_dir) as lookup:
+                            changed = rewrite_metadata(data, origin=self.strm_origin, route=self.route,
+                                read_local=lambda path: read_strm(self.root, path), lookup=lookup) or changed
+                    if changed:
                         raw = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode()
-                except (ValueError, TypeError, UnicodeError):
-                    pass
+                except (ValueError, TypeError, UnicodeError, RecursionError):
+                    if scoped_enabled():
+                        return Response("Invalid media metadata", status_code=502)
                 response = Response(bytes(raw), status_code=200)
                 response.raw_headers = [(k, v) for k, v in clean_headers(upstream.headers.raw) if k not in {b"content-length", b"content-encoding", b"etag", b"content-md5"}] + [(b"content-length", str(len(raw)).encode())]
                 return response
@@ -522,5 +562,5 @@ def start_for(owner):
         os.getenv("CS_EMBY_STRM_ORIGIN", f"http://moviepilot:{listener.port}"), listener.port,
         os.getenv("CS_EMBY_STRM_ROOT", "/strm"), str(config.get("strm_proxy_route") or "d"),
         configured_hosts() if hardened_downloads() else os.getenv("CS_EMBY_DOWNLOAD_HOSTS", "").split(","),
-        delete_owner=owner)
+        delete_owner=owner, media_names_dir=owner.get_data_path() if scoped_enabled() else None)
     return GatewayServer(app, port)

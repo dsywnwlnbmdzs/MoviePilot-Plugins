@@ -93,7 +93,8 @@ def write_new(root, directories, name, content):
 
 
 def scan_account(*, reader, reference, provider, key, root, cloud_root, origin, route,
-                 extensions, still_current, max_entries=100000, max_directories=10000, max_depth=64):
+                 extensions, still_current, max_entries=100000, max_directories=10000, max_depth=64,
+                 record_name=None):
     result = ScanResult()
     root = Path(root)
     account = account_root(root, provider.key, provider.playback_binding)
@@ -166,8 +167,11 @@ def scan_account(*, reader, reference, provider, key, root, cloud_root, origin, 
                 path = sign_path(key, route, provider.key, provider.playback_binding,
                                  str(values.get(reference.proxy_identifier) or ""))
                 output_name = Path(item.name).stem + ".strm"
-                outcome = write_new(root, (*account_parts, *relative), output_name, origin + path)
+                value = origin + path
+                outcome = write_new(root, (*account_parts, *relative), output_name, value)
                 setattr(result, outcome, getattr(result, outcome) + 1)
+                if record_name is not None and outcome in {"created", "unchanged"}:
+                    record_name(value, item.name)
             except (OSError, ScopeError, ValueError, TypeError, UnicodeError):
                 result.invalid += 1
     return result

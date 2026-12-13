@@ -239,3 +239,50 @@ def test_signed_route_accepted_only_in_scoped_mode(setup, monkeypatch):
     assert gw.local_url("http://moviepilot:9527/d/ABC123") is None
     monkeypatch.delenv("CS_SCOPED_STRM", raising=False)
     assert gw.local_url(value) is None
+
+
+@pytest.mark.parametrize("path_kind", ["url", "local"])
+def test_scoped_metadata_and_playback(setup, monkeypatch, tmp_path, path_kind):
+    account = load_module("utils.account_strm")
+    media = load_module("core.api.media_view")
+    c, s, gw, f = setup
+    monkeypatch.setenv("CS_SCOPED_STRM", "1")
+    key = b"x" * 32
+    value = "http://moviepilot:9527" + account.sign_path(key, "d", "115", account.binding(key, "115", "123"), "ABC123")
+    f.write_text(value)
+    s["value"] = value if path_kind == "url" else str(f)
+    gw.media_names_dir = tmp_path
+    media.save_names(tmp_path, {value: "Original.4K.mkv"})
+    catalog = c.get("/Users/user1/Items/12?api_key=user-token")
+    assert catalog.status_code == 200
+    source = catalog.json()["MediaSources"][0]
+    assert source["Name"] == "115 | Original.4K.mkv"
+    assert source["Path"] == "/strm/Drive-115/Original.4K.mkv"
+    assert value not in catalog.text and not source["SupportsDirectPlay"]
+    reply = info(c)
+    assert reply.status_code == 200
+    source = reply.json()["MediaSources"][0]
+    assert source["Path"] == "/strm/Drive-115/Original.4K.mkv"
+    assert source["SupportsDirectStream"] and not source["SupportsDirectPlay"]
+    assert "api_key=user-token" in source["DirectStreamUrl"]
+    assert value not in reply.text
+    assert stream(c).status_code == 302
+    assert f.read_text() == value
+
+
+def test_scoped_header_auth_requests_private_relay(setup, monkeypatch):
+    account = load_module("utils.account_strm")
+    c, s, gw, f = setup
+    monkeypatch.setenv("CS_SCOPED_STRM", "1")
+    key = b"x" * 32
+    s["value"] = "http://moviepilot:9527" + account.sign_path(key, "d", "115", account.binding(key, "115", "123"), "ABC123")
+    f.write_text(s["value"])
+    s["mode"] = "relay"
+    hdr = {"X-Emby-Token": "user-token"}
+    assert c.get("/Items/12/PlaybackInfo?UserId=user1", headers=hdr).status_code == 200
+    response = c.get("/Videos/12/stream?Static=true&MediaSourceId=mediasource_12", headers=hdr, follow_redirects=False)
+    assert response.status_code == 206
+    last = s["seen"][-1]
+    assert last.url.host == "127.0.0.1"
+    assert last.headers["x-cs-internal-relay"] == "1"
+    assert "x-emby-token" not in last.headers

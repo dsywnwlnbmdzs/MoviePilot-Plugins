@@ -164,6 +164,19 @@ class TestScoped115PlaybackHeaders(unittest.TestCase):
         self.assertEqual(result.status_code, 302)
         self.assertEqual(drive.resolve_download_link.call_args.kwargs, {"user_agent": "Emby/1.0"})
 
+    def test_internal_force_relay_keeps_115_ua(self):
+        drive = StubDrive(url="https://115cdn.com/a?f=1")
+        drive.key = "115"
+        drive.resolve_download_link = Mock(return_value=(drive.url, {"user-agent": "Emby/1.0"}))
+        api = build_api(drive=drive)
+        result = _proxy.ProxyResult(status_code=206)
+        with patch.object(_proxy, "scoped_enabled", return_value=True), \
+                patch.object(_proxy, "resolve_path", return_value=(drive, "fixture")), \
+                patch.object(api, "_relay_result", return_value=result) as relay:
+            self.assertIs(api.handle_request({}, request_headers={"User-Agent": "Emby/1.0"},
+                                           scoped_path="/fixture", force_relay=True), result)
+            self.assertEqual(relay.call_args.args[1], {"user-agent": "Emby/1.0"})
+
     def test_ua_mismatch_or_cookie_needs_relay(self):
         for headers in ({"user-agent": "other"}, {"User-Agent": "Emby", "Cookie": "synthetic"}):
             self.assertTrue(_proxy._p115_needs_relay("https://115cdn.com/a?f=1", headers, "Emby"))

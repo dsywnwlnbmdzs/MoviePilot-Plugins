@@ -788,7 +788,7 @@ class StrmProxyApi(OwnerDelegator):
     def handle_request(
             self, params: Mapping[str, Any], method: str = "GET",
             request_headers: Optional[Mapping[str, str]] = None, *,
-            scoped_path: Optional[str] = None,
+            scoped_path: Optional[str] = None, force_relay: bool = False,
     ) -> ProxyResult:
         """按参数解析文件；需要认证头的网盘走中转，其余网盘继续跳转。"""
         if not self._proxy_enabled:
@@ -853,7 +853,7 @@ class StrmProxyApi(OwnerDelegator):
                            if scoped_115 else _needs_relay(download_headers))
         except ValueError:
             return error_result("115 播放授权所需请求头不完整", status.HTTP_502_BAD_GATEWAY)
-        if needs_relay:
+        if needs_relay or (scoped_enabled() and force_relay):
             def resolver():
                 refreshed_url, refreshed_headers = resolve_link()
                 validate_if_enabled(str(refreshed_url or ""), drive_key)
@@ -1183,6 +1183,8 @@ class StrmProxyServer:
                     result = server._api.handle_request(
                         {}, method, self.headers,
                         scoped_path=parsed.path if not parsed.query and not parsed.fragment else "",
+                        force_relay=(self.client_address[0] in {"127.0.0.1", "::1"}
+                                     and self.headers.get("X-CS-Internal-Relay") == "1"),
                     )
                 elif first == segment:
                     result = server._api.handle_request(
