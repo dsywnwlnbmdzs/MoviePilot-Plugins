@@ -316,12 +316,13 @@ class ManagedPlayback:
                         ref = self.reference(source)
                         if not ref:
                             continue
-                        with name_lookup(self.owner.get_data_path(), include_size=True) as lookup:
-                            observed = lookup(ref[0])
+                        observed = lookup(ref[0])
                         filename = observed[0] if isinstance(observed, tuple) else None
                         if iso_source(source, ref, filename):
                             mark_iso(source)
                             filename = "media.iso"
+                        else:
+                            filename = None
                         url = stream_url(item, source, key, prefix="/emby", filename=filename,
                                          audio=str(node.get("Type", "")).lower() == "audio")
                         if not url:
@@ -336,9 +337,9 @@ class ManagedPlayback:
                     if field != "MediaSources" and isinstance(child, (dict, list)):
                         collect(child)
 
-        if base:
-            collect(data, root=True)
         with name_lookup(self.owner.get_data_path(), include_size=True) as lookup:
+            if base:
+                collect(data, root=True)
             changed = rewrite_metadata(data, origin=self.origin, route=self.route,
                 read_local=lambda path: self.read_strm(self.root, path), lookup=lookup,
                 preserve_direct_play=True)
@@ -389,6 +390,7 @@ class ManagedPlayback:
                 if iso_source(source, ref, filename):
                     mark_iso(source)
                     filename = "media.iso"
+                    record("ISO_SOURCE_READY")
                 # Match DDSRem: a verified, finite signed STRM can be offered
                 # as direct play even if Emby's generic probe flags are false.
                 # The actual client must still support the source codec.

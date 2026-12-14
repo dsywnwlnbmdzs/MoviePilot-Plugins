@@ -576,3 +576,16 @@ def test_iso_strm_source_preserves_iso_in_playback_info(adapter):
     assert media["VideoType"] == "Iso"
     assert urlsplit(media["Path"]).path.endswith("/stream.iso")
     assert urlsplit(media["DirectStreamUrl"]).path.endswith("/stream.iso")
+
+
+def test_iso_catalog_preserves_extension(adapter):
+    obj, _, _, _ = setup(adapter)
+    obj.read_strm = lambda root, path: 'http://old-origin:9527/d/v1/115/test/signed/reference'
+    data = {'Id':'123', 'Type':'Movie', 'Path':'/strm/movie.iso.strm',
+            'MediaSources':[source(Path='/strm/movie.iso.strm', Container='mkv')]}
+    assert obj.decorate(data, request=request(), item_id='123')
+    media = data["MediaSources"][0]
+    assert media["Container"] == "iso"
+    assert media["VideoType"] == "Iso"
+    assert urlsplit(media["Path"]).path.endswith("/stream.iso")
+    assert data["Path"] == media["Path"]
