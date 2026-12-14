@@ -126,7 +126,18 @@ def test_invalid_or_ambiguous_reference(adapter, sources):
     api.handle_request.assert_not_called()
 
 
-def test_auth_header_blocked_without_relay(adapter):
+def test_auth_header_redirects_by_default_without_forwarding_credentials(adapter):
+    obj, api, calls, _ = setup(adapter)
+    response = asyncio.run(obj.redirect(request(headers=((b'x-emby-token', b'test-token'),)), '123', 'stream'))
+    assert response.status_code == 302
+    assert response.headers['location'] == 'https://cdn.115.com/test'
+    assert len(calls) == 1
+    api.handle_request.assert_called_once_with({}, 'HEAD', {'User-Agent': 'fixture-player'},
+                                              scoped_path='/d/v1/115/test/signed/reference', redirect_only=True)
+
+
+def test_auth_header_blocked_without_relay_when_strict(adapter, monkeypatch):
+    monkeypatch.setenv('CS_EMBY_TRUST_HEADER_REDIRECT', '0')
     obj, api, calls, _ = setup(adapter)
     response = asyncio.run(obj.redirect(request(headers=((b'x-emby-token',b'test-token'),)), '123', 'stream'))
     assert response.status_code == 409
