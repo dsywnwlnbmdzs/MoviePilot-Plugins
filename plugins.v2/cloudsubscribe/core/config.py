@@ -234,7 +234,7 @@ class UIConfig:
         try:
             from ..drive.scanner import DriverRegistry
             for driver_cls in DriverRegistry.get_definitions():
-                for group in driver_cls.get_config_groups():
+                for group in DriverRegistry.config_groups(driver_cls):
                     for field in group.fields:
                         cls._extract_field_default(defaults, field)
         except Exception as error:
@@ -396,6 +396,8 @@ class UIConfig:
         if not isinstance(target, dict):
             return {}
         import re
+        from ..utils.cloud_routing import validate_config as validate_cloud_routing
+        validate_cloud_routing(target)
         from ..utils.scoped_inbox import inbox_interval
         target["auto_inbox_interval_minutes"] = inbox_interval(target.get("auto_inbox_interval_minutes"))
         current_year = datetime.datetime.now().year

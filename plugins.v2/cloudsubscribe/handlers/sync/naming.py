@@ -37,6 +37,7 @@ from ...core.media import media_identity
 from ...utils import FileMatcher, MediaFileParser
 from .baseline import normalize_platform_cache_key
 from ...utils.episodes import format_episode_ranges
+from ...utils.cloud_routing import resolve_relative
 from .utils import (
     is_upgrade_backup_name,
     strip_upgrade_backup_suffix,
@@ -129,10 +130,19 @@ class SyncNamingService(OwnerDelegator):
             source_name: str,
             season: int = None,
             episode: int = None,
+            routing_override=None,
     ) -> Optional[Path]:
-        """使用当前分类目录和重命名模板生成完整目标路径。"""
+        """使用统一的网盘分类及命名路径（本地镜像与网盘一致）。"""
         effective_media = self._effective_mediainfo(subscribe, mediainfo)
-        classified_root = self._platform_classified_root(
+        if routing_override is not None:
+            route, reader, cloud_root = routing_override
+        else:
+            route = getattr(self, "_cloud_routing", None)
+            reader = getattr(self, "_cloud_directories", None)
+            cloud_root = getattr(self, "_CLOUD_MEDIA_ROOT", root_path)
+        if not isinstance(route, dict):
+            route = None
+        classified_root = Path(root_path) if route else self._platform_classified_root(
             root_path, subscribe, effective_media
         )
         if not classified_root:
@@ -163,6 +173,20 @@ class SyncNamingService(OwnerDelegator):
                 relative_name = f"{clean_title}{year_part}/Season {s_num}/{clean_title} - S{s_num:02d}E{e_num:02d}{source_suffix}"
             else:
                 relative_name = f"{clean_title}{year_part}/{clean_title}{year_part}{source_suffix}"
+        if route:
+            def list_dirs(path):
+                if not reader:
+                    raise ValueError("无法确认目标网盘目录")
+                checked, files = self._resolve_and_list(reader, str(path))
+                if not checked:
+                    raise ValueError("目标网盘目录读取失败，已停止整理以避免重复目录")
+                return [item.name for item in files if item.is_directory]
+
+            relative_name = resolve_relative(
+                route, cloud_root, effective_media,
+                self._resolve_classification_category(subscribe, effective_media),
+                relative_name, season, list_dirs,
+            )
         return classified_root / Path(relative_name)
 
     def _platform_target_file(
@@ -173,10 +197,16 @@ class SyncNamingService(OwnerDelegator):
             source_name: str,
             season: int = None,
             episode: int = None,
+            routing_override=None,
     ) -> Optional[Path]:
         """生成平台目标文件路径。"""
+        if routing_override is None:
+            return self._platform_rename_path(
+                root_path, subscribe, mediainfo, source_name, season, episode
+            )
         return self._platform_rename_path(
-            root_path, subscribe, mediainfo, source_name, season, episode
+            root_path, subscribe, mediainfo, source_name, season, episode,
+            routing_override=routing_override,
         )
 
     def _platform_target(
@@ -187,11 +217,18 @@ class SyncNamingService(OwnerDelegator):
             source_name: str,
             season: int = None,
             episode: int = None,
+            routing_override=None,
     ) -> Tuple[str, str]:
         """生成平台分类后的目标目录和规范文件名。"""
-        full_path = self._platform_target_file(
-            root_path, subscribe, mediainfo, source_name, season, episode
-        )
+        if routing_override is None:
+            full_path = self._platform_target_file(
+                root_path, subscribe, mediainfo, source_name, season, episode
+            )
+        else:
+            full_path = self._platform_target_file(
+                root_path, subscribe, mediainfo, source_name, season, episode,
+                routing_override=routing_override,
+            )
         if not full_path:
             return "", ""
         parent_posix = full_path.parent.as_posix()

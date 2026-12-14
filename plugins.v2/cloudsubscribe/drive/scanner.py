@@ -10,6 +10,7 @@ from typing import Any, Dict, List, Optional, Type
 from app.log import logger
 
 from ..core.definitions import DriverDefinition, FieldSpec, GroupSpec
+from ..utils.cloud_routing import DEFAULTS, key as route_key
 
 
 class DriverRegistry:
@@ -58,6 +59,32 @@ class DriverRegistry:
         return sorted(cls._definitions.values(), key=lambda d: getattr(d, "order", 100))
 
     @classmethod
+    def config_groups(cls, definition, context=None):
+        groups = list(definition.get_config_groups(context))
+        if not definition.get_media_path_key():
+            return groups
+        drive = definition.id
+        labels = {"movie": "电影目录", "tv": "电视剧目录", "anime": "动漫目录", "unknown": "未识别目录"}
+        groups.append(GroupSpec(
+            tab=drive, title="网盘自动分类目录", icon="mdi-folder-multiple-outline",
+            hint="启用后直接按本盘媒体库根目录和下列相对路径归档，无需 MP 本地整理目录。已有文件不自动搬迁。",
+            fields=[
+                FieldSpec(key=route_key(drive, "enabled"), label="独立网盘分类",
+                          type="switch", default=False, cols=12),
+                *[FieldSpec(key=route_key(drive, kind), label=labels[kind],
+                            default=default, placeholder=default, cols=6,
+                            hint="相对于本盘媒体库目录，不要填写开头的斜杠。")
+                  for kind, default in DEFAULTS.items()],
+                FieldSpec(key=route_key(drive, "subcategories"), label="保留二级分类",
+                          type="switch", default=False, cols=6),
+                FieldSpec(key=route_key(drive, "reuse"), label="复用已有影视目录",
+                          type="switch", default=True, cols=6,
+                          hint="在目标分类下复用唯一匹配的影视与季目录，冲突时暂停；不会移动旧文件。"),
+            ],
+        ))
+        return groups
+
+    @classmethod
     def get_driver_schemas(cls, context: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
         """生成所有网盘驱动的动态表单元数据，直接下发给前端进行自适应渲染。"""
         schemas = []
@@ -67,7 +94,7 @@ class DriverRegistry:
                 "title": def_cls.name,
                 "icon": def_cls.icon,
             }
-            groups = [g.to_dict() for g in def_cls.get_config_groups(context)]
+            groups = [g.to_dict() for g in cls.config_groups(def_cls, context)]
             schemas.append({
                 "id": def_cls.id,
                 "subtab": subtab,
