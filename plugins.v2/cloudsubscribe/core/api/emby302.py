@@ -254,8 +254,16 @@ class ManagedPlayback:
         ttl = _CACHE_TTL
         if source_expires is not None:
             ttl = min(ttl, source_expires - monotonic())
+        params = parse_qsl(urlsplit(location).query, keep_blank_values=True)
+        # 115 c is the permitted number of simultaneous opens. A nonzero
+        # value is a limited link, not a reusable URL for parallel Range reads.
+        if ref[2] == "115":
+            limits = [v for k, v in params if k.lower() == "c"]
+            if limits and (len(limits) != 1 or limits[0] not in ("0", "")):
+                record("LIMITED_LINK_NO_CACHE")
+                return
         # Honor explicit provider URL expiry. Do not extend a signed URL's life.
-        for k, v in parse_qsl(urlsplit(location).query):
+        for k, v in params:
             if k.lower() in {"t", "expires", "expire", "expiration"} and v.isdigit():
                 expiry = int(v)
                 if expiry > 10**12:
@@ -528,6 +536,7 @@ class ManagedPlayback:
                 scoped_path=ref[1], redirect_only=True)
             LOG.warning("EMBY302_TIMING=RESOLVER_MS:%d", (monotonic()-started)*1000)
             if result.status_code != 302:
+                LOG.warning("EMBY302_RESOLVER_STATUS=%d", result.status_code)
                 return event("RESOLVER_NOT_REDIRECTABLE", result.status_code if result.status_code in (404, 409, 502, 503) else 502)
             location = result.headers.get("Location")
             validate_url(location, ref[2])
