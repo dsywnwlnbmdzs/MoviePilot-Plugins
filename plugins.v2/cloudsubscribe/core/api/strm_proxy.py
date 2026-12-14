@@ -865,9 +865,13 @@ class StrmProxyApi(OwnerDelegator):
                 return downloader.resolve_download_link(file_item, user_agent=download_ua)
             return downloader.resolve_download_link(file_item)
 
+        if redirect_only:
+            logger.info("STRM_LINK_MODE=" + ("115_OPENAPI" if use_native else "115_COOKIE" if scoped_115 else "QUARK" if drive_key == "quark" else "OTHER"))
         try:
             url, download_headers = resolve_link()
         except NativeOpenError as error:
+            if redirect_only:
+                logger.info("STRM_LINK_POLICY=OPENAPI_REJECTED")
             logger.warning("115 OpenAPI 播放解析失败（无凭据输出）")
             return error_result(str(error), status.HTTP_502_BAD_GATEWAY)
         except Exception as error:
@@ -880,6 +884,14 @@ class StrmProxyApi(OwnerDelegator):
             validate_if_enabled(url, drive_key)
         except DownloadPolicyError:
             return error_result("网盘播放地址不在允许范围", status.HTTP_502_BAD_GATEWAY)
+        if redirect_only and scoped_115:
+            params = parse_qs(urlsplit(url).query, keep_blank_values=True)
+            flags = params.get("f", [""])
+            limits = params.get("c", [""])
+            auth = ("NONE" if flags in ([""], ["0"]) else "UA" if flags == ["1"] else "COOKIE" if flags == ["3"] else "OTHER")
+            concurrency = "UNLIMITED" if limits in ([""], ["0"]) else "LIMITED"
+            logger.info("STRM_LINK_AUTH=" + auth)
+            logger.info("STRM_LINK_CONCURRENCY=" + concurrency)
         try:
             needs_relay = (_p115_needs_relay(url, download_headers, consumer_ua)
                            if scoped_115 else _needs_relay(download_headers))
