@@ -30,7 +30,10 @@ from ...vendor.embyreverseproxy.playback_core import (
     event, record,
 )
 
-from ...vendor.embyreverseproxy.named_media import named_path, valid_filename
+from ...vendor.embyreverseproxy.named_media import (
+    named_path, valid_filename, client_family, readable_iri, media_label,
+    catalog_display_path,
+)
 
 LOG = logging.getLogger("uvicorn.error")
 _ID = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
@@ -326,15 +329,13 @@ class ManagedPlayback:
         except (ScopeError, ValueError, TypeError):
             return None
 
-    def readable_path(self, base, item, source, key, ref, name, direct):
+    def readable_path(self, base, item, source, key, ref, name, direct, *, family=""):
         if base and valid_filename(name) and media_extension({}, name):
             # Keep the source visible even in clients that show only basename.
-            label = ("115" if ref[2] == "115" else "夸克") + " - " + name
-            if not valid_filename(label):
-                label = name
+            label = media_label(ref[2], name)
             path = named_path(self.owner._scoped_strm_key, item, source["Id"], key, label)
             if path:
-                return base + path
+                return base + (readable_iri(path) if family == "infuse" else path)
         return base + direct
 
     def decorate(self, data, request=None, item_id=None):
@@ -343,6 +344,7 @@ class ManagedPlayback:
         # same-origin, authenticated Emby routes for verified media sources.
         key = token(request) if request is not None else None
         base = client_origin(request) if key else None
+        family = client_family(request)
         paths = []
 
         def collect(node, root=False):
@@ -369,10 +371,10 @@ class ManagedPlayback:
                                          audio=str(node.get("Type", "")).lower() == "audio")
                         if not url:
                             continue
-                        absolute = self.readable_path(base, item, source, key, ref, filename, url)
+                        absolute = self.readable_path(base, item, source, key, ref, filename, url, family=family)
                         paths.append((source, absolute, url, ref, filename, size, iso))
                         if item_ref and ref == item_ref:
-                            matching.append((absolute, size))
+                            matching.append((catalog_display_path(family, absolute, ref[2], filename), size))
                     if len(matching) == 1:
                         absolute, size = matching[0]
                         paths.append((node, absolute, None, None, None,
@@ -391,10 +393,13 @@ class ManagedPlayback:
             if ref is not None:
                 apply_source_metadata(node, ref, filename, size, iso)
                 client_source_path(node, absolute, direct)
+                node["Path"] = catalog_display_path(family, absolute, ref[2], filename)
             else:
                 node["Path"] = absolute
                 if size is not None and node.get("Type") in {"Movie", "Episode", "Video"}:
                     node["Size"] = size
+        if paths and family == "senplayer":
+            record("PRESENTATION_SENPLAYER_CATALOG")
         return changed or bool(paths)
 
     async def prepare_info(self, request, data, item_id, body, upstream_direct_play):
@@ -419,6 +424,7 @@ class ManagedPlayback:
             self.decorate(data, request=request, item_id=item_id)
             return
         base = client_origin(request)
+        family = client_family(request)
         prepared = []
         with name_lookup(self.owner.get_data_path(), include_size=True) as lookup:
             for source in data["MediaSources"]:
@@ -446,7 +452,7 @@ class ManagedPlayback:
                 source["DirectStreamUrl"] = url
                 source.pop("RequiredHttpHeaders", None)
                 if base:
-                    absolute = self.readable_path(base, item_id, source, key, ref, filename, url)
+                    absolute = self.readable_path(base, item_id, source, key, ref, filename, url, family=family)
                     client_source_path(source, absolute, url)
                     record("CLIENT_PATH_8097")
         self.prime_sources(request, key, item_id, settings, data["MediaSources"], prepared)

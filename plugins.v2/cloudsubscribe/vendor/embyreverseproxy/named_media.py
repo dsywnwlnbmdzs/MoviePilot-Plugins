@@ -7,7 +7,7 @@ import hashlib
 import hmac
 import json
 import re
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESSIV
@@ -73,3 +73,58 @@ def open_named_path(secret, item_id, ticket, filename):
     except (InvalidTag, ValueError, TypeError, binascii.Error, UnicodeError):
         pass
     return None
+
+
+def client_family(request):
+    """Use client identification only for presentation, never authorization."""
+    if request is None:
+        return ""
+    values = [request.headers.get("user-agent", "")]
+    fields = {"x-emby-client", "x-mediabrowser-client", "client"}
+    values.extend(v for k, v in request.headers.items() if k.lower() in fields)
+    values.extend(v for k, v in request.query_params.multi_items() if k.lower() in fields)
+    for header in ("authorization", "x-emby-authorization"):
+        for value in request.headers.getlist(header):
+            values.extend(re.findall(r'\bClient\s*=\s*"([^"\r\n]+)"', value, re.I))
+    found = set()
+    for value in values:
+        found.update(re.findall(r"\b(infuse|senplayer)\b", value.lower()))
+    return next(iter(found)) if len(found) == 1 else ""
+
+
+def readable_iri(path):
+    """Render the named path in a JSON DTO, not as an HTTP Location header.
+
+    Decode just the last segment once. Keep URL structural delimiters escaped,
+    so a filename cannot change the target, query or fragment. HTTP clients
+    encode the Unicode/space representation when sending the request.
+    """
+    if not path.startswith("/emby/cs-media/"):
+        return path
+    prefix, _, tail = path.rpartition("/")
+    try:
+        name = unquote(tail, errors="strict")
+    except UnicodeError:
+        return path
+    if not valid_filename(name):
+        return path
+    safe = "-._~!$&'()*+,;=:@[] "
+    rendered = "".join(c if (c.isascii() and (c.isalnum() or c in safe))
+                       or (not c.isascii() and c.isprintable()) else quote(c, safe="")
+                       for c in name)
+    return prefix + "/" + rendered
+
+
+def media_label(drive, filename):
+    if not valid_filename(filename) or drive not in {"115", "quark"}:
+        return None
+    label = ("115" if drive == "115" else "\u5938\u514b") + " - " + filename
+    return label if valid_filename(label) else filename
+
+
+def catalog_display_path(family, absolute, drive, filename):
+    # SenPlayer's catalog details print the whole Path verbatim. Preserve the
+    # authenticated DirectStreamUrl and real PlaybackInfo Path separately.
+    if family == "senplayer":
+        return media_label(drive, filename) or absolute
+    return absolute

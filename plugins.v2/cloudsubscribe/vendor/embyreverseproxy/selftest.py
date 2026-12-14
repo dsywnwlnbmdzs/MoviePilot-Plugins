@@ -138,14 +138,14 @@ async def run():
                 assert [s["Id"] for s in media] == ["source1", "source2"]
                 assert media[0]["Size"] == 68719476736
                 assert media[0]["SupportsDirectPlay"] is True
-                assert unquote(urlsplit(media[0]["Path"]).path.rsplit("/", 1)[-1]) == "115 - movie.mkv"
+                assert urlsplit(media[0]["Path"]).path.rsplit("/", 1)[-1] == "115 - movie.mkv"
                 assert urlsplit(media[0]["Path"]).path.startswith("/emby/cs-media/123/")
                 assert not urlsplit(media[0]["Path"]).query and token not in media[0]["Path"]
                 assert urlsplit(media[0]["DirectStreamUrl"]).path == "/emby/videos/123/stream.mkv"
                 assert media[0]["Name"] == "115 | movie.mkv"
                 assert urlsplit(media[0]["Path"]).netloc == "media.example:8097"
                 assert "moviepilot:9527" not in str(media)
-                assert unquote(urlsplit(media[1]["Path"]).path.rsplit("/", 1)[-1]) == "夸克 - movie.mp4"
+                assert urlsplit(media[1]["Path"]).path.rsplit("/", 1)[-1] == "夸克 - movie.mp4"
                 assert not urlsplit(media[1]["Path"]).query and token not in media[1]["Path"]
                 assert parse_qs(urlsplit(media[1]["DirectStreamUrl"]).query)["MediaSourceId"] == ["source2"]
                 assert media[1]["Size"] == 104857600
@@ -170,6 +170,27 @@ async def run():
                 assert catalog["MediaSources"][0]["Size"] == 68719476736
                 assert catalog["MediaSources"][0]["Path"] == media[0]["Path"]
                 assert catalog["MediaSources"][1]["Path"] == media[1]["Path"]
+                # Catalog display is not a playback grant. SenPlayer gets
+                # plain labels, while its actual playback URL stays usable.
+                sen = await client.get("/emby/users/user1/items/123",
+                    params={"api_key": token, "Fields": "MediaSources"},
+                    headers={"User-Agent": "CFNetwork/1", "X-Emby-Client": "SenPlayer"})
+                assert sen.status_code == 200
+                sen_sources = sen.json()["MediaSources"]
+                assert sen_sources[0]["Path"] == "115 - movie.mkv"
+                assert sen_sources[1]["Path"] == "夸克 - movie.mp4"
+                assert sen_sources[0]["Size"] == 68719476736
+                assert sen_sources[1]["Size"] == 104857600
+                assert urlsplit(sen_sources[0]["DirectStreamUrl"]).path == "/emby/videos/123/stream.mkv"
+                assert parse_qs(urlsplit(sen_sources[1]["DirectStreamUrl"]).query)["MediaSourceId"] == ["source2"]
+                # Do not replace the actual SenPlayer PlaybackInfo Path with
+                # a display label; that client may read either playback field.
+                sen_info = await client.post("/emby/Items/123/PlaybackInfo",
+                    params={"api_key": token}, json={"IsPlayback": True},
+                    headers={"User-Agent": "SenPlayer/2"})
+                assert sen_info.status_code == 200
+                assert urlsplit(sen_info.json()["MediaSources"][0]["Path"]).netloc == "media.example:8097"
+                assert sen_info.json()["MediaSources"][0]["Size"] == 68719476736
                 urls = catalog["ExternalUrls"]
                 assert {u["Name"].split(":", 1)[0] for u in urls} == set(players.ALL_EXTERNAL_PLAYER_KEYS)
                 assert len(urls) == 28
