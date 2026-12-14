@@ -60,9 +60,9 @@ def sensitive_headers(request):
 
 
 def static_request(request, name):
-    path = request.url.path.lower().rstrip("/")
-    original_file = bool(re.fullmatch(r"/(?:emby/)?items/[a-z0-9_-]+/(?:file|download)", path))
-    if not (_STREAM.fullmatch(name or "") or original_file):
+    # Download/file APIs have their own Emby download authorization.
+    # Do not intercept them based on playback authorization alone.
+    if not _STREAM.fullmatch(name or ""):
         return False
     values = query_values(request, "Static")
     if values:
@@ -109,6 +109,10 @@ class ManagedPlayback:
         self.read_strm = read_strm
         self.transport = transport
         self.header_redirect = os.getenv("CS_EMBY_TRUST_HEADER_REDIRECT", "0") == "1"
+
+    @staticmethod
+    def log_native_route():
+        record("FALLBACK_NATIVE_HLS")
 
     def reference(self, source):
         value = source.get("Path") if isinstance(source, dict) else None
