@@ -1,5 +1,7 @@
 from asyncio import Lock, gather
 from contextlib import asynccontextmanager
+from http.cookiejar import CookieJar, DefaultCookiePolicy
+import logging
 from hashlib import sha256
 from re import IGNORECASE, compile as re_compile, search as re_search, sub as re_sub
 from time import monotonic
@@ -24,7 +26,22 @@ from httpx import (
 from starlette.requests import ClientDisconnect
 from websockets import connect
 
-from app.sdk.logging import logger
+class _PrivateLog:
+    """Do not record upstream URLs, Emby tokens, client paths or exceptions."""
+    def __getattr__(self, level):
+        emit = getattr(logging.getLogger("cloudsubscribe.emby302"), level)
+        return lambda *args, **kwargs: emit("EMBY302_UPSTREAM_" + level.upper())
+
+
+logger = _PrivateLog()
+
+
+class _NoCookies(DefaultCookiePolicy):
+    def set_ok(self, cookie, request):
+        return False
+
+    def return_ok(self, cookie, request):
+        return False
 
 from .external_players import (
     ALL_EXTERNAL_PLAYER_KEYS,
@@ -278,6 +295,7 @@ def create_app(
     media_source_path_prefixes: Optional[List[str]] = None,
     external_player_url: bool = False,
     external_player_list: Optional[List[str]] = None,
+    managed_playback=None,
 ) -> FastAPI:
     """
     创建 Emby 反向代理 FastAPI 应用
@@ -295,7 +313,7 @@ def create_app(
     media_source_path_prefixes = _normalize_media_source_path_prefixes(
         media_source_path_prefixes or []
     )
-    if external_player_url:
+    if external_player_url and managed_playback is None:
         _player_keys = (
             [k for k in external_player_list if k in EXTERNAL_PLAYERS]
             if external_player_list
@@ -483,10 +501,14 @@ def create_app(
         FastAPI 生命周期管理器：创建共享 httpx 客户端及缓存，关闭时清理资源
         """
         limits = Limits(max_keepalive_connections=20, keepalive_expiry=30.0)
-        app.state.http_client_follow = AsyncClient(follow_redirects=True, limits=limits)
+        # A managed deployment never follows arbitrary Emby redirects or
+        # shares upstream cookies between unrelated authenticated users.
+        app.state.http_client_follow = AsyncClient(
+            follow_redirects=managed_playback is None, limits=limits,
+            trust_env=False, cookies=CookieJar(policy=_NoCookies()))
         app.state.http_client_no_follow = AsyncClient(
-            follow_redirects=False, limits=limits
-        )
+            follow_redirects=False, limits=limits,
+            trust_env=False, cookies=CookieJar(policy=_NoCookies()))
         app.state.playback_url_cache = {}
         app.state.playback_cache_order = []
         app.state.playback_cache_lock = Lock()
@@ -500,13 +522,14 @@ def create_app(
 
     app = FastAPI(lifespan=lifespan)
 
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=["*"],
-        allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
-    )
+    if managed_playback is None:
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=["*"],
+            allow_credentials=True,
+            allow_methods=["*"],
+            allow_headers=["*"],
+        )
 
     @app.middleware("http")
     async def path_to_lower_middleware(request: Request, call_next):
@@ -543,7 +566,8 @@ def create_app(
         return {
             k: v
             for k, v in request.headers.items()
-            if k.lower() not in HOP_BY_HOP_HEADERS and k.lower() != "host"
+            if k.lower() not in HOP_BY_HOP_HEADERS and k.lower() not in {"host", "forwarded", "x-cs-internal-relay"}
+            and not k.lower().startswith("x-forwarded-")
         }
 
     def _real_client_ip(request: Request) -> str:
@@ -608,6 +632,11 @@ def create_app(
         :return: 重定向、流式响应或错误 JSON
         """
         if name.lower() in NON_MEDIA_NAMES:
+            return await _reverse_proxy(request)
+        if managed_playback is not None:
+            response = await managed_playback.redirect(request, item_id, name)
+            if response is not None:
+                return response
             return await _reverse_proxy(request)
         api_key = extract_api_key(request)
         resp = await _try_media_response(item_id, api_key, request)
@@ -1080,6 +1109,12 @@ def create_app(
                 headers=_resp_headers_from_httpx(resp),
             )
 
+        if managed_playback is not None:
+            await managed_playback.prepare_info(request, data, item_id, body,
+                                               _apply_force_direct_play_to_media_sources)
+            return JSONResponse(content=data, status_code=200,
+                headers=_strip_response_validators(_resp_headers_from_httpx(resp)))
+
         mask_non_playback_paths = request.query_params.get(
             "IsPlayback", ""
         ).lower() in ("false", "0")
@@ -1346,6 +1381,8 @@ def create_app(
 
         resp_headers = _strip_response_validators(resp_headers)
 
+        if managed_playback is not None:
+            managed_playback.decorate(data)
         masked_count = _mask_media_source_paths(data, media_source_path_prefixes)
         if masked_count:
             logger.debug("已遮罩媒体源路径: count=%s", masked_count)
@@ -1629,7 +1666,7 @@ def create_app(
         """
         if (
             request.method == "GET"
-            and media_source_path_prefixes
+            and (media_source_path_prefixes or managed_playback is not None)
             and _requests_media_sources(request)
         ):
             return await _proxy_media_sources_response(request)
