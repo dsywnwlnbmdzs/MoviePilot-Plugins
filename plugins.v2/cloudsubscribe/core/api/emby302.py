@@ -25,7 +25,6 @@ from .strm_proxy import StrmProxyApi
 
 LOG = logging.getLogger("uvicorn.error")
 _ID = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
-_STREAM = re.compile(r"(?:stream|original)(?:\.(?:mp4|mkv|avi|mov|webm|m4v|mpeg|mpg|m2ts|ts|iso|flac|mp3|aac|m4a|ogg|wav))?\Z", re.I)
 _AUTH_QUERY = {"api_key", "x-emby-token", "x-mediabrowser-token"}
 _MAX_JSON = 8 * 1024 * 1024
 
@@ -57,22 +56,6 @@ def sensitive_headers(request):
         "x-api-key", "proxy-authorization", "x-auth-token", "x-access-token"))
         or any(re.search(r"\bToken\s*=", value, re.I)
                for value in request.headers.getlist("x-emby-authorization")))
-
-
-def static_request(request, name):
-    # Download/file APIs have their own Emby download authorization.
-    # Do not intercept them based on playback authorization alone.
-    if not _STREAM.fullmatch(name or ""):
-        return False
-    values = query_values(request, "Static")
-    if values:
-        return len(values) == 1 and values[0].lower() in {"true", "1"}
-    # Explicit encoding, segment or time-based requests stay in Emby.
-    return not any(k.lower() in {
-        "videocodec", "audiocodec", "videobitrate", "audiobitrate",
-        "maxwidth", "maxheight", "maxstreamingbitrate", "transcodingcontainer",
-        "transcodingsubprotocol", "starttimeticks", "livestreamid",
-    } for k, _ in request.query_params.multi_items())
 
 
 def eligible(source, item_id):
@@ -167,9 +150,6 @@ class ManagedPlayback:
         if disabled("isplayback"):
             self.decorate(data)
             return
-        if disabled("enabledirectplay") and disabled("enabledirectstream"):
-            record("INFO_EXPLICIT_TRANSCODE")
-            return
         prepared = 0
         with name_lookup(self.owner.get_data_path(), include_size=True) as lookup:
             for source in data["MediaSources"]:
@@ -237,8 +217,11 @@ class ManagedPlayback:
     async def redirect(self, request, item_id, name):
         if not _ID.fullmatch(item_id):
             return fallback("INVALID_ITEM")
-        if not static_request(request, name):
-            return fallback("NON_STATIC_ROUTE")
+        # DDSRem owns MEDIA_ROUTES and NON_MEDIA_NAMES. Do not add a second
+        # filter for file extensions, Static, codecs, bitrate or seek options.
+        # Download/sync endpoints have separate Emby authorization semantics.
+        if not name:
+            return fallback("NATIVE_DOWNLOAD")
         key = token(request)
         if not key:
             return fallback("NO_AUTH_TOKEN")  # normal Emby auth; never resolve a cached source
@@ -252,13 +235,18 @@ class ManagedPlayback:
         sources = data["MediaSources"]
         if sid:
             matches = [s for s in sources if isinstance(s, dict) and s.get("Id") == sid]
+            if len(matches) != 1:
+                return fallback("SOURCE_NOT_UNIQUE")
         else:
-            matches = sources if len(sources) == 1 else []
-        if len(matches) != 1:
-            return fallback("SOURCE_NOT_UNIQUE")
-        if not eligible(matches[0], item_id):
-            return fallback("LIVE_OR_UNSUPPORTED_SOURCE")
-        ref = self.reference(matches[0])
+            matches = sources
+        # DDSRem uses the first playable source in Emby order when no source
+        # was specified. Keep signed account validation for every candidate.
+        ref = None
+        for source in matches:
+            if eligible(source, item_id):
+                ref = self.reference(source)
+                if ref:
+                    break
         if not ref:
             return fallback("NO_SIGNED_SOURCE")
         if sensitive_headers(request) and not self.header_redirect:
