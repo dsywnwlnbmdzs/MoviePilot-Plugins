@@ -11,6 +11,9 @@ import json
 import logging
 import os
 import re
+from collections import OrderedDict
+from hashlib import sha256
+from time import monotonic, time
 from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlsplit
 
@@ -27,6 +30,8 @@ LOG = logging.getLogger("uvicorn.error")
 _ID = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
 _AUTH_QUERY = {"api_key", "x-emby-token", "x-mediabrowser-token"}
 _MAX_JSON = 8 * 1024 * 1024
+_CACHE_TTL = 90
+_CACHE_MAX = 500
 
 
 def query_values(request, key):
@@ -91,8 +96,60 @@ class ManagedPlayback:
         self.root, self.origin = Path(root), origin
         self.read_strm = read_strm
         self.transport = transport
+        self.cache = OrderedDict()
+        self.pending = {}
         # Match ordinary Emby clients by default; strict deployments can opt out.
         self.header_redirect = os.getenv("CS_EMBY_TRUST_HEADER_REDIRECT", "1") == "1"
+
+    def cache_key(self, request, key, item_id, sid):
+        # Hash credentials; never log or persist the cache keys or URLs.
+        return (sha256(key.encode()).digest(), item_id, sid,
+                request.headers.get("user-agent", ""))
+
+    def provider_stamp(self, ref):
+        provider, _ = resolve_path(self.owner._scoped_strm_key, self.route,
+                                   ref[1], self.owner._cloud_drive_registry)
+        cfg = getattr(self.owner, "_applied_config", None) or {}
+        return (id(provider), getattr(provider, "playback_scope", None),
+                cfg.get("p115_playback_mode"), cfg.get("p115_mp_storage_id"))
+
+    def cached_url(self, key):
+        entry = self.cache.get(key)
+        if entry:
+            expires, location, ref, stamp = entry
+            try:
+                if monotonic() < expires and self.provider_stamp(ref) == stamp:
+                    validate_url(location, ref[2])
+                    self.cache.move_to_end(key)
+                    return location
+            except (ScopeError, DownloadPolicyError, ValueError, TypeError):
+                pass
+            self.cache.pop(key, None)
+        return None
+
+    def remember_url(self, key, location, ref, stamp):
+        ttl = _CACHE_TTL
+        # Honor explicit provider URL expiry. Do not extend a signed URL's life.
+        for k, v in parse_qsl(urlsplit(location).query):
+            if k.lower() in {"t", "expires", "expire", "expiration"} and v.isdigit():
+                expiry = int(v)
+                if expiry > 10**12:
+                    expiry /= 1000
+                if expiry > 10**9:
+                    ttl = min(ttl, expiry - time() - 10)
+        if ttl <= 0:
+            return
+        self.cache[key] = (monotonic() + ttl, location, ref, stamp)
+        self.cache.move_to_end(key)
+        while len(self.cache) > _CACHE_MAX:
+            self.cache.popitem(last=False)
+
+    @staticmethod
+    def direct_response(location):
+        record("DIRECT_302")
+        return Response(status_code=302, headers={
+            "Location": location, "Cache-Control": "private, no-store",
+            "Referrer-Policy": "no-referrer"})
 
     @staticmethod
     def log_native_route():
@@ -198,11 +255,9 @@ class ManagedPlayback:
                 "EnableDirectStream": True, "AutoOpenLiveStream": False}
         if sid:
             body["MediaSourceId"] = sid
-        try:
-            async with httpx.AsyncClient(transport=self.transport, trust_env=False,
-                                         follow_redirects=False, timeout=httpx.Timeout(10, connect=4)) as client:
+        async def fetch(client):
                 async with client.stream("POST", self.emby + "/Items/" + item_id + "/PlaybackInfo",
-                                         headers=headers, json=body) as resp:
+                                         headers=headers, json=body, timeout=httpx.Timeout(10, connect=4)) as resp:
                     if resp.status_code != 200:
                         return None
                     raw = bytearray()
@@ -211,6 +266,15 @@ class ManagedPlayback:
                         if len(raw) > _MAX_JSON:
                             return None
                     return json.loads(raw)
+        try:
+            # Use the upstream DDSRem lifespan-managed connection pool.
+            client = getattr(request.scope.get("app"), "state", None)
+            shared = getattr(client, "http_client_no_follow", None)
+            if self.transport is None and shared is not None:
+                return await fetch(shared)
+            async with httpx.AsyncClient(transport=self.transport, trust_env=False,
+                                         follow_redirects=False) as isolated:
+                return await fetch(isolated)
         except (httpx.HTTPError, ValueError, UnicodeError):
             return None
 
@@ -229,7 +293,35 @@ class ManagedPlayback:
         if len(ids) > 1 or (ids and not _ID.fullmatch(ids[0])):
             return event("INVALID_SOURCE", 400)
         sid = ids[0] if ids else ""
+        if sensitive_headers(request) and not self.header_redirect:
+            return event("CLIENT_AUTH_HEADER_REDIRECT_NOT_ENABLED", 409)
+        cache_key = self.cache_key(request, key, item_id, sid)
+        location = self.cached_url(cache_key)
+        if location:
+            record("CACHE_HIT")
+            return self.direct_response(location)
+        # Concurrent probe/range requests for the same authenticated source
+        # share one lookup. Keep the lock table bounded by active requests.
+        gate, count = self.pending.get(cache_key, (asyncio.Lock(), 0))
+        self.pending[cache_key] = (gate, count + 1)
+        try:
+            async with gate:
+                location = self.cached_url(cache_key)
+                if location:
+                    record("CACHE_HIT")
+                    return self.direct_response(location)
+                return await self.resolve(request, item_id, sid, key, cache_key)
+        finally:
+            _, count = self.pending[cache_key]
+            if count == 1:
+                self.pending.pop(cache_key, None)
+            else:
+                self.pending[cache_key] = (gate, count - 1)
+
+    async def resolve(self, request, item_id, sid, key, cache_key):
+        started = monotonic()
         data = await self.playback_info(request, item_id, sid, key)
+        LOG.warning("EMBY302_TIMING=PLAYBACKINFO_MS:%d", (monotonic()-started)*1000)
         if not response_ok(data):
             return event("EMBY_AUTH_OR_PLAYBACKINFO_FAILED", 403)
         sources = data["MediaSources"]
@@ -249,25 +341,24 @@ class ManagedPlayback:
                     break
         if not ref:
             return fallback("NO_SIGNED_SOURCE")
-        if sensitive_headers(request) and not self.header_redirect:
-            # The server cannot force a native player to discard custom auth
-            # headers on a cross-host redirect. No hidden relay on this path.
-            return event("CLIENT_AUTH_HEADER_REDIRECT_NOT_ENABLED", 409)
         try:
+            stamp = self.provider_stamp(ref)
+            started = monotonic()
             api = self.owner._get_component(StrmProxyApi)
             ua = request.headers.get("user-agent", "")
             result = await asyncio.to_thread(
                 api.handle_request, {}, "HEAD", {"User-Agent": ua},
                 scoped_path=ref[1], redirect_only=True)
+            LOG.warning("EMBY302_TIMING=RESOLVER_MS:%d", (monotonic()-started)*1000)
             if result.status_code != 302:
                 return event("RESOLVER_NOT_REDIRECTABLE", result.status_code if result.status_code in (404, 409, 502, 503) else 502)
             location = result.headers.get("Location")
             validate_url(location, ref[2])
-            # Never follow it or forward Emby credentials, query or cookies.
-            record("DIRECT_302")
-            return Response(status_code=302, headers={
-                "Location": location, "Cache-Control": "private, no-store",
-                "Referrer-Policy": "no-referrer"})
+            # Invalidate an in-flight resolution if the account changed.
+            if self.provider_stamp(ref) != stamp:
+                return event("ACCOUNT_CHANGED", 409)
+            self.remember_url(cache_key, location, ref, stamp)
+            return self.direct_response(location)
         except (DownloadPolicyError, ScopeError, ValueError, TypeError):
             return event("UNAPPROVED_REDIRECT", 502)
         except Exception:
