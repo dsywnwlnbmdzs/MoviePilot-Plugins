@@ -96,9 +96,9 @@ def write_new(root, directories, name, content, *, update_origin=False, legacy_n
             os.close(fd)
             fd = child
         existing = _existing(fd, name, payload, update_origin=update_origin)
-        # Avoid duplicate library items from an old extensionless STRM.
-        # A scanner is not authorized to remove old library entries: report
-        # the conflict until the existing ISO file is explicitly renamed.
+        # Avoid duplicate library items from an older ISO double suffix.
+        # Never delete or overwrite an existing library entry. Report a
+        # conflict until that matching legacy file is explicitly renamed.
         if existing is None and legacy_name is not None and _existing(
                 fd, legacy_name, payload, update_origin=True) in ("unchanged", "origin_changed"):
             return "conflicts"
@@ -208,11 +208,13 @@ def scan_account(*, reader, reference, provider, key, root, cloud_root, origin, 
                 iso = Path(item.name).suffix.lower() == ".iso"
                 path = sign_path(key, route, provider.key, provider.playback_binding,
                                  str(values.get(reference.proxy_identifier) or ""), iso=iso)
-                legacy_name = Path(item.name).stem + ".strm"
-                output_name = Path(item.name).stem + ".iso.strm" if iso else legacy_name
+                # All formats share the original .strm naming convention.
+                # The signed URL still carries .iso for optical-disc playback.
+                output_name = Path(item.name).stem + ".strm"
+                legacy_name = Path(item.name).stem + ".iso.strm" if iso else None
                 value = origin + path
                 outcome = write_new(root, (*account_parts, *relative), output_name, value,
-                                    update_origin=True, legacy_name=legacy_name if iso else None)
+                                    update_origin=True, legacy_name=legacy_name)
                 setattr(result, outcome, getattr(result, outcome) + 1)
                 if outcome in {"created", "unchanged", "updated"}:
                     if record_name is not None:

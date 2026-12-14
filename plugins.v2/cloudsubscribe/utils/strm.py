@@ -216,8 +216,7 @@ class StrmGenerator:
         target_resolved = local_dir.resolve(strict=False)
         if target_resolved != root_resolved and root_resolved not in target_resolved.parents:
             raise StrmTemplateError(f"STRM 目标目录越出本地挂载根路径：{target_resolved}")
-        suffix = ".iso.strm" if Path(file_name).suffix.lower() == ".iso" else ".strm"
-        return local_dir / (Path(file_name).stem + suffix)
+        return local_dir / f"{Path(file_name).stem}.strm"
 
     def write(
             self,
