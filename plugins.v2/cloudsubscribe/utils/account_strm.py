@@ -96,10 +96,12 @@ def _validate_fields(route, drive, tag, file_id):
         raise ScopeError("Invalid scoped STRM fields")
 
 
-def sign_path(key, route, drive, tag, file_id):
+def sign_path(key, route, drive, tag, file_id, *, iso=False):
     _validate_fields(route, drive, tag, file_id)
     sig = _mac(key, "playback-v1", route, drive, tag, file_id)
-    return f"/{route}/v1/{drive}/{tag}/{file_id}/{sig}"
+    # ISO is a presentation alias for the very same authenticated file.
+    # It neither grants access nor selects a different account or object.
+    return f"/{route}/v1/{drive}/{tag}/{file_id}/{sig}" + (".iso" if iso else "")
 
 
 def parse_path(route, path):
@@ -108,6 +110,8 @@ def parse_path(route, path):
         raise ScopeError("Invalid scoped STRM route")
     drive, tag, file_id, sig = parts[3:]
     _validate_fields(route, drive, tag, file_id)
+    if sig.endswith(".iso"):
+        sig = sig[:-4]
     if not _SIG.fullmatch(sig):
         raise ScopeError("Invalid scoped STRM signature")
     return drive, tag, file_id, sig

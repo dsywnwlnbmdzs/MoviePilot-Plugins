@@ -130,6 +130,16 @@ def name_lookup(directory, *, include_size=False):
                 try:
                     query = "SELECT name,size_bytes FROM names WHERE ref=?" if has_size else "SELECT name,NULL FROM names WHERE ref=?"
                     row = db.execute(query, (_digest(value),)).fetchone()
+                    # Old media names/sizes are indexed by the original
+                    # reference. Reuse them for a validated ISO alias.
+                    if not row and value.endswith(".iso"):
+                        p = urlsplit(value)
+                        try:
+                            parse_path(p.path.split("/")[1], p.path)
+                        except (ValueError, IndexError):
+                            pass
+                        else:
+                            row = db.execute(query, (_digest(value[:-4]),)).fetchone()
                     if row and safe_name(row[0]):
                         name = (row[0], media_size(row[1])) if include_size else row[0]
                 except sqlite3.Error:

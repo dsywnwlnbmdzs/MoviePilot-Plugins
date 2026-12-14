@@ -58,6 +58,39 @@ class OriginTests(unittest.TestCase):
             self.assertEqual(scan.write_new(root, (), filename, other, update_origin=True), "conflicts")
             self.assertEqual((root / filename).read_text(), new)
 
+    def test_iso_alias_retains_signature_and_account(self):
+        key = b"x" * 32
+        tag = account.binding(key, "115", "42")
+        provider = types.SimpleNamespace(playback_binding=tag)
+        registry = {"115": provider}
+        path = account.sign_path(key, "d", "115", tag, "abc123")
+        iso = account.sign_path(key, "d", "115", tag, "abc123", iso=True)
+        self.assertEqual(iso, path + ".iso")
+        self.assertEqual(account.resolve_path(key, "d", iso, registry), (provider, "abc123"))
+        self.assertEqual(account.resolve_path(key, "d", path, registry), (provider, "abc123"))
+        for bad in (iso + ".iso", path + ".mkv", iso.replace("abc123", "other"),
+                    iso.replace(tag, "0" * 32)):
+            with self.subTest(bad=bad), self.assertRaises(account.ScopeError):
+                account.resolve_path(key, "d", bad, registry)
+
+    def test_iso_migration_does_not_duplicate_or_overwrite(self):
+        key = b"x" * 32
+        tag = account.binding(key, "115", "42")
+        old = "http://moviepilot:9527" + account.sign_path(key, "d", "115", tag, "abc123")
+        new = old + ".iso"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.assertEqual(scan.write_new(root, (), "movie.strm", old), "created")
+            self.assertEqual(scan.write_new(root, (), "movie.iso.strm", new,
+                update_origin=True, legacy_name="movie.strm"), "conflicts")
+            self.assertFalse((root / "movie.iso.strm").exists())
+            (root / "movie.strm").rename(root / "movie.iso.strm")
+            self.assertEqual(scan.write_new(root, (), "movie.iso.strm", new,
+                update_origin=True, legacy_name="movie.strm"), "updated")
+            self.assertEqual((root / "movie.iso.strm").read_text(), new)
+            self.assertEqual(scan.write_new(root, (), "movie.iso.strm", old,
+                update_origin=True), "conflicts")
+
     def test_do_not_overwrite_symlink(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

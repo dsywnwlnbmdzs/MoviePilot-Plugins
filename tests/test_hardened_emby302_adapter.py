@@ -563,3 +563,16 @@ def test_quark_unrelated_c_parameter_keeps_redirect_cache(adapter):
     ref = obj.reference(quark_source())
     obj.remember_url(key, 'https://drive.quark.cn/test?c=1', ref, obj.provider_stamp(ref))
     assert key in obj.cache
+
+
+def test_iso_strm_source_preserves_iso_in_playback_info(adapter):
+    obj, _, _, data = setup(adapter, sources=[source(Path='/strm/movie.iso.strm', Container='mkv', VideoType='VideoFile')])
+    obj.read_strm = lambda root, path: 'http://old-origin:9527/d/v1/115/test/signed/reference'
+    def force(data, item):
+        data["MediaSources"][0]["SupportsDirectPlay"] = True
+    asyncio.run(obj.prepare_info(request(), data, '123', b'', force))
+    media = data["MediaSources"][0]
+    assert media["Container"] == "iso"
+    assert media["VideoType"] == "Iso"
+    assert urlsplit(media["Path"]).path.endswith("/stream.iso")
+    assert urlsplit(media["DirectStreamUrl"]).path.endswith("/stream.iso")

@@ -39,7 +39,7 @@ def safe_name(value):
 
 
 def same_signed_reference(old, new):
-    """Only permit an origin change, never a different account/file/signature."""
+    """Permit the same signed reference to change origin or add its ISO alias."""
     try:
         before, after = (urlsplit(value.decode("utf-8").strip()) for value in (old, new))
         for value in (before, after):
@@ -49,8 +49,8 @@ def same_signed_reference(old, new):
                 return False
             playback_origin(f"{value.scheme}://{value.netloc}")
         route = after.path.split("/")[1]
-        parse_path(route, after.path)
-        return before.path == after.path
+        same = parse_path(route, before.path) == parse_path(route, after.path)
+        return same and (before.path == after.path or after.path == before.path + ".iso")
     except (ValueError, IndexError, UnicodeError, TypeError):
         return False
 
@@ -76,9 +76,10 @@ def _existing(fd, name, payload, *, update_origin=False):
         os.close(existing)
 
 
-def write_new(root, directories, name, content, *, update_origin=False):
+def write_new(root, directories, name, content, *, update_origin=False, legacy_name=None):
     """Create a file or migrate its origin only with the exact same signed path."""
-    if not all(safe_name(part) for part in (*directories, name)):
+    if not all(safe_name(part) for part in (*directories, name)) or (
+            legacy_name is not None and (not safe_name(legacy_name) or legacy_name == name)):
         raise ScopeError("Invalid local media path")
     payload = content.encode("utf-8")
     if len(payload) > 8192:
@@ -95,6 +96,12 @@ def write_new(root, directories, name, content, *, update_origin=False):
             os.close(fd)
             fd = child
         existing = _existing(fd, name, payload, update_origin=update_origin)
+        # Avoid duplicate library items from an old extensionless STRM.
+        # A scanner is not authorized to remove old library entries: report
+        # the conflict until the existing ISO file is explicitly renamed.
+        if existing is None and legacy_name is not None and _existing(
+                fd, legacy_name, payload, update_origin=True) in ("unchanged", "origin_changed"):
+            return "conflicts"
         if existing not in (None, "origin_changed"):
             return existing
         temp = ".strm-scan-" + secrets.token_hex(16)
@@ -198,12 +205,14 @@ def scan_account(*, reader, reference, provider, key, root, cloud_root, origin, 
             result.files += 1
             try:
                 values = reference.reference_values(item)
+                iso = Path(item.name).suffix.lower() == ".iso"
                 path = sign_path(key, route, provider.key, provider.playback_binding,
-                                 str(values.get(reference.proxy_identifier) or ""))
-                output_name = Path(item.name).stem + ".strm"
+                                 str(values.get(reference.proxy_identifier) or ""), iso=iso)
+                legacy_name = Path(item.name).stem + ".strm"
+                output_name = Path(item.name).stem + ".iso.strm" if iso else legacy_name
                 value = origin + path
                 outcome = write_new(root, (*account_parts, *relative), output_name, value,
-                                    update_origin=True)
+                                    update_origin=True, legacy_name=legacy_name if iso else None)
                 setattr(result, outcome, getattr(result, outcome) + 1)
                 if outcome in {"created", "unchanged", "updated"}:
                     if record_name is not None:

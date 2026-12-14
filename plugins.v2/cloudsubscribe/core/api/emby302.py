@@ -72,6 +72,20 @@ def client_source_path(source, absolute):
             source[field] = absolute
 
 
+def iso_source(source, ref, filename=None):
+    # Trust only the already verified STRM path or indexed original filename.
+    # Do not guess the optical-disc subtype (BluRay vs DVD).
+    path = source.get("Path", "")
+    return (isinstance(filename, str) and filename.lower().endswith(".iso")
+            or isinstance(path, str) and path.lower().endswith(".iso.strm")
+            or ref[1].endswith(".iso"))
+
+
+def mark_iso(source):
+    source["Container"] = "iso"
+    source["VideoType"] = "Iso"
+
+
 def sensitive_headers(request):
     # Ordinary MediaBrowser device identification without Token is not secret.
     return bool(any(request.headers.get(name) for name in (
@@ -302,7 +316,13 @@ class ManagedPlayback:
                         ref = self.reference(source)
                         if not ref:
                             continue
-                        url = stream_url(item, source, key, prefix="/emby",
+                        with name_lookup(self.owner.get_data_path(), include_size=True) as lookup:
+                            observed = lookup(ref[0])
+                        filename = observed[0] if isinstance(observed, tuple) else None
+                        if iso_source(source, ref, filename):
+                            mark_iso(source)
+                            filename = "media.iso"
+                        url = stream_url(item, source, key, prefix="/emby", filename=filename,
                                          audio=str(node.get("Type", "")).lower() == "audio")
                         if not url:
                             continue
@@ -366,6 +386,9 @@ class ManagedPlayback:
                         source["Name"] = ("115" if ref[2] == "115" else "夸克") + " | " + name
                     if media_size(size):
                         source["Size"] = size
+                if iso_source(source, ref, filename):
+                    mark_iso(source)
+                    filename = "media.iso"
                 # Match DDSRem: a verified, finite signed STRM can be offered
                 # as direct play even if Emby's generic probe flags are false.
                 # The actual client must still support the source codec.
