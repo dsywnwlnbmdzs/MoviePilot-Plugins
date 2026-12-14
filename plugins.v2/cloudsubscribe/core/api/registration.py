@@ -651,6 +651,11 @@ class MoviePilotRegistration(OwnerDelegator):
             },
         ]
 
+    def run_scheduled_subscribe_search(self, progress_callback=None) -> bool:
+        if not self._enabled or (self._applied_config or {}).get("scheduled_subscribe_enabled", True) is not True:
+            return True
+        return self.sync_subscribes(progress_callback=progress_callback, scheduled_search=True)
+
     def get_service(self) -> List[Dict[str, Any]]:
         if not self._enabled:
             return []
@@ -711,7 +716,7 @@ class MoviePilotRegistration(OwnerDelegator):
                         "id": "CloudSubscribe",
                         "name": "网盘订阅助手服务",
                         "trigger": CronTrigger.from_crontab(self._cron),
-                        "func": self.sync_subscribes,
+                        "func": self.run_scheduled_subscribe_search,
                         "kwargs": {}
                     })
                 except Exception as e:
@@ -720,7 +725,7 @@ class MoviePilotRegistration(OwnerDelegator):
                         "id": "CloudSubscribe",
                         "name": "网盘订阅助手服务",
                         "trigger": CronTrigger.from_crontab("0 18-23 * * *"),
-                        "func": self.sync_subscribes,
+                        "func": self.run_scheduled_subscribe_search,
                         "kwargs": {}
                     })
             else:
@@ -728,7 +733,7 @@ class MoviePilotRegistration(OwnerDelegator):
                     "id": "CloudSubscribe",
                     "name": "网盘订阅助手服务",
                     "trigger": CronTrigger.from_crontab("0 18-23 * * *"),
-                    "func": self.sync_subscribes,
+                    "func": self.run_scheduled_subscribe_search,
                     "kwargs": {}
                 })
 

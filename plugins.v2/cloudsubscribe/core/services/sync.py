@@ -1,6 +1,7 @@
 """订阅同步执行与并发编排。"""
 
 import time
+from datetime import date
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from threading import Event as ThreadEvent, Thread
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -15,6 +16,9 @@ from .runtime import sync_lock
 from ...core import CloudDriveCapability, OwnerDelegator
 from ...core.media import subscribe_media_key, tmdb_id_of
 from ...utils.cache import create_platform_ttl_cache
+from ...utils.subscription_schedule import (
+    SearchCooldowns, calendar_date, cooldown_hours, next_recheck, split_targets,
+)
 
 _SUBSCRIBE_MEDIA_KEY_CACHE = create_platform_ttl_cache(
     "sync:subscribe_media_keys", maxsize=512, ttl=60
@@ -166,7 +170,7 @@ class SyncExecutionService(OwnerDelegator):
         return result
 
     def _prepare_searchable_subscribes(
-            self, subscribes: List[Any]
+            self, subscribes: List[Any], automatic: bool = False
     ) -> Tuple[List[Any], int]:
         """统一准备媒体身份、目标集和播出日历，供任务线程直接复用（多线程并发加速）。"""
         if not subscribes:
@@ -205,6 +209,31 @@ class SyncExecutionService(OwnerDelegator):
                 "all_targets_future": False,
                 "defer_until": "",
             }
+            policy = self._applied_config or {}
+            gate = automatic and policy.get("subscribe_release_gate_enabled", True) is True
+            preparation["release_gate"] = gate
+            if gate and self._sync_handler:
+                today = date.today()
+                if is_tv:
+                    calendar = self._sync_handler.get_tv_subscribe_calendar(
+                        subscribe, preparation["tmdb_id"]) or {}
+                    dates = calendar.get("episode_dates") or {}
+                    eligible, future = split_targets(expected_episodes, dates, today)
+                    preparation.update(
+                        episode_dates=dates, aired_target_episodes=eligible,
+                        unreleased_episodes=sorted(future),
+                        all_targets_future=bool(future and not eligible),
+                    )
+                    if future and not eligible:
+                        preparation["defer_until"] = min(future.values()).isoformat()
+                        self._sync_handler.defer_subscribe_until(
+                            subscribe, next_recheck(future, today), "目标剧集尚未播出")
+                else:
+                    release = calendar_date(getattr(subscribe, "release_date", None))
+                    if release and release > today:
+                        preparation.update(all_targets_future=True, defer_until=release.isoformat())
+                        self._sync_handler.defer_subscribe_until(
+                            subscribe, next_recheck({1: release}, today), "电影尚未上映")
             setattr(subscribe, "_cloudsubscribe_preparation", preparation)
             return subscribe
 
@@ -469,6 +498,7 @@ class SyncExecutionService(OwnerDelegator):
             history_search_targets: Optional[List[Dict[str, Any]]] = None,
             upgrade_request: Optional[Dict[str, Any]] = None,
             manual_upgrade: bool = False,
+            scheduled_search: bool = False,
     ) -> bool:
         if self._stop_requested():
             logger.info("同步任务已收到停止请求，取消执行")
@@ -683,6 +713,10 @@ class SyncExecutionService(OwnerDelegator):
                 if int(item.get("subscribe_id") or 0) > 0
             }
             candidates = []
+            policy = self._applied_config or {}
+            gate_enabled = scheduled_search and policy.get("subscribe_release_gate_enabled", True) is True
+            cooldown_enabled = scheduled_search and policy.get("subscribe_cooldown_enabled", True) is True
+            cooldowns = self._owner.__dict__.setdefault("_scheduled_subscribe_cooldowns", SearchCooldowns())
             for subscribe in all_subscribes:
                 if history_target_request and bool(
                         getattr(subscribe, "_transient_target", False)
@@ -696,9 +730,20 @@ class SyncExecutionService(OwnerDelegator):
                 if subscribe_id_value in pending_subscribe_ids:
                     postprocessing_count += 1
                     continue
+                if cooldown_enabled:
+                    key = (str(getattr(self._cloud_drive, "key", "")), subscribe_id_value,
+                           subscribe_media_key(subscribe), int(getattr(subscribe, "start_episode", 0) or 0),
+                           int(getattr(subscribe, "total_episode", 0) or 0))
+                    if not cooldowns.due(key, cooldown_hours(policy.get("subscribe_cooldown_hours", 3))):
+                        deferred_count += 1
+                        logger.debug(f"订阅自动检查冷却中，跳过：{getattr(subscribe, 'name', '')}")
+                        continue
+                    setattr(subscribe, "_cloudsubscribe_cooldown_key", key)
+                else:
+                    setattr(subscribe, "_cloudsubscribe_cooldown_key", None)
                 defer_entry = (
                     self._sync_handler.get_subscribe_defer(subscribe)
-                    if self._sync_handler else None
+                    if gate_enabled and self._sync_handler else None
                 )
                 if defer_entry:
                     deferred_count += 1
@@ -717,7 +762,8 @@ class SyncExecutionService(OwnerDelegator):
                     f"正在预处理订阅列表（共 {len(candidates)} 个）",
                     8,
                 )
-            prepared, unresolved_tmdb_count = self._prepare_searchable_subscribes(candidates)
+            prepared, unresolved_tmdb_count = self._prepare_searchable_subscribes(
+                candidates, automatic=scheduled_search)
             if prepared:
                 logger.debug(
                     f"订阅批量预处理完成：{len(prepared)} 个唯一订阅"
@@ -1134,6 +1180,7 @@ class SyncExecutionService(OwnerDelegator):
             queue_revision: Optional[int] = None,
             result: Optional[Dict[str, Any]] = None,
             lock_acquired: bool = False,
+            scheduled_search: bool = False,
     ) -> bool:
         is_full_sync = (
                 subscribe_id is None
@@ -1207,6 +1254,7 @@ class SyncExecutionService(OwnerDelegator):
                     history_search_targets=history_search_targets,
                     manual_upgrade=manual_upgrade,
                     upgrade_request=upgrade_request,
+                    scheduled_search=scheduled_search and is_full_sync,
                 )
             except Exception as e:
                 logger.error(f"同步任务异常：{e}")

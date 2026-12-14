@@ -3,6 +3,7 @@ TMDB 剧集解析、日历与订阅元数据识别修复服务。
 """
 import datetime
 import re
+import time
 from concurrent.futures import Future
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -125,8 +126,34 @@ class SyncMetadataService(OwnerDelegator):
             subscribe: Any,
             tmdb_id: Optional[int] = None,
     ) -> Optional[Dict[str, Any]]:
-        """剧集搜索直接通过各渠道检索结果自适应感知更新，不再请求与解析 TMDB 季网页。"""
-        return None
+        """Read the supported host TMDB episode API, never scrape season web pages."""
+        from ...utils.subscription_schedule import episode_dates
+        try:
+            media_id = int(tmdb_id or tmdb_id_of(subscribe) or 0)
+            if media_id <= 0:
+                return None
+            season = normalize_season(getattr(subscribe, "season", 1))
+            group = str(getattr(subscribe, "episode_group", None) or "").strip() or None
+            key = normalize_platform_cache_key(("air_dates_v1", media_id, season, group))
+            now = time.time()
+            with self._subscribe_defer_lock:
+                cached = self._subscribe_calendar_cache.get(key)
+                if cached and now - cached.get("checked_at", 0) < (21600 if cached.get("episode_dates") else 600):
+                    return dict(cached)
+            from app.chain.tmdb import TmdbChain
+            try:
+                dates = episode_dates(TmdbChain().tmdb_episodes(
+                    tmdbid=media_id, season=season, episode_group=group))
+            except Exception as error:
+                logger.debug(f"剧集播出日期查询失败：{type(error).__name__}")
+                dates = {}
+            result = {"checked_at": now, "episode_dates": dates}
+            with self._subscribe_defer_lock:
+                self._subscribe_calendar_cache.set(key, result)
+            return result
+        except Exception as error:
+            logger.debug(f"剧集日历不可用：{type(error).__name__}")
+            return None
 
     @staticmethod
     def _tmdb_id_from_media(value: Any) -> int:

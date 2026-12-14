@@ -59,6 +59,28 @@ export function createBasicSection(cloudDriveItems, options = {}) {
             cols: 8,
             show: (config) => config.scheduled_subscribe_enabled !== false,
           },
+          {
+            key: "subscribe_release_gate_enabled",
+            label: "按上映 / 播出日期搜索",
+            type: "switch",
+            hint: "自动搜索跳过明确尚未播出的目标；日期未知仍正常处理，手动搜索不受限制。",
+            cols: 6,
+          },
+          {
+            key: "subscribe_cooldown_enabled",
+            label: "单订阅搜索冷却",
+            type: "switch",
+            hint: "限制同一订阅自动检查频率，手动搜索不受限制。",
+            cols: 6,
+          },
+          {
+            key: "subscribe_cooldown_hours",
+            label: "单订阅自动检查最小间隔",
+            type: "select",
+            items: [1, 2, 3, 6, 12, 24].map(value => ({ title: value + " 小时", value })),
+            cols: 6,
+            show: (config) => config.subscribe_cooldown_enabled !== false,
+          },
         ],
       },
       {

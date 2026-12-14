@@ -59,6 +59,9 @@ class UIConfig:
             "webhook_timeout": 10,
             "cron": "30 2,10,18 * * *",
             "scheduled_subscribe_enabled": True,
+            "subscribe_release_gate_enabled": True,
+            "subscribe_cooldown_enabled": True,
+            "subscribe_cooldown_hours": 3,
             "auto_subscribe_enabled": False,
             "auto_subscribe_onlyonce": False,
             "auto_subscribe_cron": "0 8 * * *",
@@ -403,6 +406,8 @@ class UIConfig:
         validate_cloud_routing(target)
         from ..utils.scoped_inbox import inbox_interval
         target["auto_inbox_interval_minutes"] = inbox_interval(target.get("auto_inbox_interval_minutes"))
+        from ..utils.subscription_schedule import cooldown_hours
+        target["subscribe_cooldown_hours"] = cooldown_hours(target.get("subscribe_cooldown_hours", 3))
         current_year = datetime.datetime.now().year
         current_month = datetime.datetime.now().month
 
