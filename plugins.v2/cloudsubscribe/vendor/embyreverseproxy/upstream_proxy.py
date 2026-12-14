@@ -1666,6 +1666,11 @@ def create_app(
 
         :return Response: 流式响应或 502 JSON 错误
         """
+        if managed_playback is not None and request.method in {"GET", "HEAD"}:
+            # Log only a constant classification, never the requested URL.
+            path = request.scope.get("path", "").lower()
+            if re_search(r"/(?:videos|audio)/[^/]+/(?:.*\.m3u8|hls(?:/|$)|main(?:/|$)|.*\.ts$)", path):
+                managed_playback.log_native_route()
         if (
             request.method == "GET"
             and (media_source_path_prefixes or managed_playback is not None)
