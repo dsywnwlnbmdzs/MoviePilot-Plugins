@@ -63,20 +63,26 @@ def _needs_relay(download_headers: Any) -> bool:
     )
 
 
-def _p115_playback_user_agent(request_headers):
-    """Use the actual consumer UA, never guess a different device identity."""
+def _p115_playback_user_agent(request_headers, *, redirect_only=False):
+    """Keep an empty consumer UA empty for 302; relay may use its own UA."""
     values = [str(value) for key, value in (request_headers or {}).items()
               if str(key).lower() == "user-agent"]
-    if len(values) != 1 or not values[0] or len(values[0]) > 1024 or any(
+    if not values or values == [""]:
+        return "", "" if redirect_only else "CloudSubscribe/1.0"
+    if len(values) != 1 or len(values[0]) > 1024 or any(
             ord(c) < 32 or ord(c) == 127 or ord(c) > 255 for c in values[0]):
+        if redirect_only:
+            raise ValueError("Invalid playback user-agent")
         return "", "CloudSubscribe/1.0"
     return values[0], values[0]
 
 
-def _p115_needs_relay(url, download_headers, consumer_ua):
+def _p115_needs_relay(url, download_headers, consumer_ua, *, redirect_only=False):
     """A redirect is safe only if the recipient already has every required header."""
     headers = {str(k).lower(): str(v) for k, v in (download_headers or {}).items()}
-    flags = parse_qs(urlsplit(url).query).get("f", [])
+    flags = parse_qs(urlsplit(url).query, keep_blank_values=True).get("f", [""])
+    if redirect_only and flags not in ([""], ["0"], ["1"], ["3"]):
+        raise ValueError("Invalid 115 download authorization flags")
     if "3" in flags and not headers.get("cookie"):
         raise ValueError("115 download cookie missing")
     if "1" in flags or "3" in flags:
@@ -84,7 +90,7 @@ def _p115_needs_relay(url, download_headers, consumer_ua):
             raise ValueError("115 download user-agent missing")
     return (any(key != "user-agent" for key in headers)
             or ("user-agent" in headers and headers["user-agent"] != consumer_ua)
-            or not consumer_ua)
+            or (not consumer_ua and not redirect_only))
 
 
 class _RelayAbort(Exception):
@@ -843,7 +849,12 @@ class StrmProxyApi(OwnerDelegator):
             cached = _tail_cache().hit(file_key, str(method).upper(), request_headers)
             if cached is not None:
                 return cached
-        consumer_ua, download_ua = _p115_playback_user_agent(request_headers)
+        try:
+            consumer_ua, download_ua = _p115_playback_user_agent(
+                request_headers, redirect_only=redirect_only and scoped_115)
+        except ValueError:
+            logger.info("STRM_LINK_POLICY=INVALID_USER_AGENT")
+            return error_result("播放器 User-Agent 无效", status.HTTP_400_BAD_REQUEST)
 
         def resolve_link(*, refresh=False):
             if use_native:
@@ -853,7 +864,7 @@ class StrmProxyApi(OwnerDelegator):
                     raise NativeOpenError("115 已签名播放账号与当前 Cookie 不匹配")
                 result = _NATIVE_OPEN_PLAYBACK.resolve(
                     storage_id, account, file_item.playback_values.get("pickcode"), download_ua,
-                    allow_cache=bool(consumer_ua) and not force_relay and not refresh,
+                    allow_cache=(bool(consumer_ua) or redirect_only) and not force_relay and not refresh,
                 )
                 latest = getattr(self, "_applied_config", None) or {}
                 if (latest.get("p115_playback_mode") != "mp_openapi"
@@ -885,6 +896,7 @@ class StrmProxyApi(OwnerDelegator):
         except DownloadPolicyError:
             return error_result("网盘播放地址不在允许范围", status.HTTP_502_BAD_GATEWAY)
         if redirect_only and scoped_115:
+            logger.info("STRM_LINK_UA=" + ("PRESENT" if download_ua else "EMPTY"))
             params = parse_qs(urlsplit(url).query, keep_blank_values=True)
             flags = params.get("f", [""])
             limits = params.get("c", [""])
@@ -893,7 +905,8 @@ class StrmProxyApi(OwnerDelegator):
             logger.info("STRM_LINK_AUTH=" + auth)
             logger.info("STRM_LINK_CONCURRENCY=" + concurrency)
         try:
-            needs_relay = (_p115_needs_relay(url, download_headers, consumer_ua)
+            needs_relay = (_p115_needs_relay(url, download_headers, consumer_ua,
+                                            redirect_only=redirect_only)
                            if scoped_115 else _needs_relay(download_headers))
         except ValueError:
             return error_result("115 播放授权所需请求头不完整", status.HTTP_502_BAD_GATEWAY)

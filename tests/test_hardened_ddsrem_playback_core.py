@@ -199,3 +199,51 @@ def test_limited_url_no_cache_even_after_concurrent_requests():
                 assert (await core.try_media_response(request(),'123','stream',obj,cdn_client=client)).status_code == 302
     asyncio.run(run())
     assert obj.calls == 2 and not obj.cache
+
+
+@pytest.mark.parametrize('range_value,expected', [(None,'NONE'), ('bytes=0-','FROM_START'), ('bytes=8589934592-8589935615','SEEK'), ('bytes=-4096','SUFFIX'), ('bytes=0-1,8-9','MULTI'), ('bad','INVALID')])
+def test_redacted_range_kind(range_value, expected):
+    assert core.range_kind(range_value) == expected
+
+
+@pytest.mark.parametrize('status,headers,expected', [
+    (206, {'Content-Range':'bytes 8589934592-8589935615/68719476736'}, 'PARTIAL'),
+    (206, {'Content-Range':'bytes 0-1023/68719476736'}, 'MISMATCH'),
+    (206, {}, 'MISSING_OR_INVALID'),
+    (200, {}, 'IGNORED'),
+    (416, {'Content-Range':'bytes */68719476736'}, 'UNSATISFIABLE'),
+    (403, {}, 'UNCONFIRMED'),
+])
+def test_redacted_head_range(status, headers, expected, caplog):
+    core.log_head_response(httpx.Response(status, headers=headers), {'Range':'bytes=8589934592-8589935615'})
+    assert 'EMBY302_CDN_HEAD_RANGE='+expected in caplog.text
+
+
+@pytest.mark.parametrize('missing', [False, True])
+def test_empty_user_agent_survives_gateway_and_cdn(missing):
+    req = request(ua='')
+    if missing:
+        req.scope['headers'] = [(k,v) for k,v in req.scope['headers'] if k!=b'user-agent']
+    obj = Boundary()
+    obj.cache_key = lambda req,key,item,sid: (key,item,sid,req.headers.get('user-agent',''))
+    seen = []
+    async def download(ref, headers):
+        seen.append(headers['User-Agent'])
+        return SimpleNamespace(status_code=302, headers={'Location':'https://cdn.115.com/movie?c=0&f=1'})
+    obj.download_link = download
+    def probe(req):
+        seen.append(req.headers.get('user-agent'))
+        return httpx.Response(206, headers={'Content-Range':'bytes 8589934592-8589935615/68719476736'})
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(probe)) as client:
+            return await core.try_media_response(req,'123','stream.mkv',obj,cdn_client=client)
+    assert asyncio.run(run()).status_code == 302
+    assert seen == ['', '']
+
+
+def test_duplicate_user_agent_rejected_before_cache():
+    req = request()
+    req.scope['headers'].append((b'user-agent',b'other'))
+    obj = Boundary()
+    assert asyncio.run(core.try_media_response(req,'123','stream.mkv',obj)).status_code == 400
+    assert obj.calls == 0

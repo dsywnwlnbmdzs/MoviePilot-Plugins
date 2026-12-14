@@ -89,6 +89,54 @@ def media_headers(request):
     return {name.title(): request.headers[name] for name in _MEDIA_HEADERS if name in request.headers}
 
 
+def range_kind(value):
+    if not value:
+        return "NONE"
+    if not isinstance(value, str) or len(value) > 1024:
+        return "INVALID"
+    if re.fullmatch(r"bytes=-[0-9]{1,20}", value, re.I):
+        return "SUFFIX"
+    if re.fullmatch(r"bytes=[0-9]{1,20}-[0-9]{0,20}", value, re.I):
+        return "FROM_START" if int(value.split("=", 1)[1].split("-", 1)[0]) == 0 else "SEEK"
+    if value.lower().startswith("bytes=") and "," in value:
+        return "MULTI"
+    return "INVALID"
+
+
+def log_head_response(response, headers):
+    # HEAD is a server-side probe, not the player's GET result. HTTP servers
+    # can legitimately ignore Range on HEAD. Log only fixed classifications.
+    kind = range_kind(headers.get("Range"))
+    if response.status_code == 416:
+        result = "UNSATISFIABLE"
+    elif response.status_code == 206:
+        cr = response.headers.get("Content-Range", "")
+        match = re.fullmatch(r"bytes ([0-9]{1,20})-([0-9]{1,20})/([0-9]{1,20}|\*)", cr, re.I)
+        if not match:
+            result = "MISSING_OR_INVALID"
+        else:
+            start, end = int(match[1]), int(match[2])
+            total = int(match[3]) if match[3] != "*" else None
+            requested = headers.get("Range", "")
+            expected = re.fullmatch(r"bytes=([0-9]{1,20})-[0-9]{0,20}", requested, re.I)
+            if start > end or (total is not None and end >= total) or (expected and start != int(expected[1])):
+                result = "MISMATCH"
+            else:
+                result = "PARTIAL"
+            if total is not None:
+                LOG.warning("EMBY302_CDN_HEAD_TOTAL=%d", total)
+    elif response.status_code == 200 and kind != "NONE":
+        result = "IGNORED"
+    else:
+        result = "NONE" if kind == "NONE" else "UNCONFIRMED"
+    LOG.warning("EMBY302_CDN_HEAD_RANGE=%s", result)
+    mime = response.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+    label = ("MEDIA" if mime.startswith(("video/", "audio/")) or mime == "application/octet-stream"
+             else "DOCUMENT" if mime in {"text/html", "application/json", "text/plain"}
+             else "OTHER" if mime else "UNSPECIFIED")
+    LOG.warning("EMBY302_CDN_HEAD_TYPE=%s", label)
+
+
 def device_digest(request):
     parts = [f"{name}:{request.headers[name]}" for name in _DEVICE_HEADERS if name in request.headers]
     return hashlib.sha256("\n".join(parts).encode()).digest()
@@ -148,6 +196,7 @@ async def resolve_redirect(client, url, drive, headers, validate, *, budget=6):
                             return url, False
                         current = target
                         continue
+                    log_head_response(response, headers)
                     if response.status_code in (200, 206):
                         record("CDN_HEAD_FINAL")
                         return current, not bool(response.headers.get("Set-Cookie"))
@@ -179,6 +228,13 @@ async def try_media_response(request, item_id, name, boundary, *, cdn_client=Non
     if context is None or isinstance(context, Response):
         return context
     key, sid = context
+    agents = request.headers.getlist("user-agent")
+    if len(agents) > 1 or any(len(ua) > 1024 or any(ord(c) < 32 or ord(c) > 126 for c in ua) for ua in agents):
+        return event("INVALID_USER_AGENT", 400)
+    headers = media_headers(request)
+    headers.setdefault("User-Agent", "")
+    LOG.warning("EMBY302_REQUEST_UA=%s", "PRESENT" if headers["User-Agent"] else "EMPTY")
+    LOG.warning("EMBY302_REQUEST_RANGE=%s", range_kind(headers.get("Range")))
     cache_key = boundary.cache_key(request, key, item_id, sid)
     location = boundary.cached_url(cache_key)
     if location:
@@ -199,9 +255,6 @@ async def try_media_response(request, item_id, name, boundary, *, cdn_client=Non
             try:
                 stamp = boundary.provider_stamp(ref)
                 started = monotonic()
-                headers = media_headers(request)
-                # Keep an explicit empty UA for the existing resolver's policy.
-                headers.setdefault("User-Agent", "")
                 result = await boundary.download_link(ref, headers)
                 LOG.warning("EMBY302_TIMING=RESOLVER_MS:%d", (monotonic() - started) * 1000)
                 if result.status_code != 302:

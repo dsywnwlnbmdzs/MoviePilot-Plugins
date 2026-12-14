@@ -57,8 +57,8 @@ def _native_storage(storage_id):
 
 
 def _header_ua(value):
-    value = str(value or "")
-    if (not value or len(value) > 1024
+    # Empty is an explicit UA, not a request for the HTTP client's default.
+    if (not isinstance(value, str) or len(value) > 1024
             or any(ord(c) < 32 or ord(c) == 127 or ord(c) > 255 for c in value)):
         raise NativeOpenError("播放器 User-Agent 无效")
     return value
