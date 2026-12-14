@@ -793,6 +793,7 @@ class StrmProxyApi(OwnerDelegator):
             self, params: Mapping[str, Any], method: str = "GET",
             request_headers: Optional[Mapping[str, str]] = None, *,
             scoped_path: Optional[str] = None, force_relay: bool = False,
+            redirect_only: bool = False,
     ) -> ProxyResult:
         """按参数解析文件；需要认证头的网盘走中转，其余网盘继续跳转。"""
         if not self._proxy_enabled:
@@ -838,7 +839,7 @@ class StrmProxyApi(OwnerDelegator):
         cache_scope = getattr(provider, "playback_scope", None)
         file_key = None if use_native else (f"{drive_key}:{cache_scope}" if cache_scope else drive_key,
                     str(getattr(file_item, "id", "") or ""))
-        if file_key is not None:
+        if file_key is not None and not redirect_only:
             cached = _tail_cache().hit(file_key, str(method).upper(), request_headers)
             if cached is not None:
                 return cached
@@ -885,6 +886,10 @@ class StrmProxyApi(OwnerDelegator):
         except ValueError:
             return error_result("115 播放授权所需请求头不完整", status.HTTP_502_BAD_GATEWAY)
         if needs_relay or (scoped_enabled() and force_relay):
+            if redirect_only:
+                # The Emby 302 adapter must never probe or download CDN bytes.
+                logger.info("STRM_REDIRECT_ONLY=PROVIDER_HEADERS_REQUIRED")
+                return error_result("网盘直链需要额外请求头，不能直接302", status.HTTP_409_CONFLICT)
             if use_native:
                 logger.info("115 MP OpenAPI 播放：安全中转")
             def resolver():
