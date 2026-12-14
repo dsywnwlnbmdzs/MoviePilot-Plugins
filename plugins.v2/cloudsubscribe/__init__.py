@@ -622,7 +622,7 @@ class CloudSubscribe(_PluginBase):
             "platform_download_policy", "block_platform_downloads",
             "takeover_platform_downloads",
             "p115_media_path", "quark_media_path", "cloud_drive",
-            "strm_proxy_enabled", "strm_generate_enabled", "local_resource_path",
+            "strm_proxy_enabled", "strm_generate_enabled", "local_resource_path", "strm_base_url",
             "auto_inbox_enabled", "auto_inbox_interval_minutes", "organize_after_transfer", "p115_transfer_path", "quark_transfer_path",
         }
         try:
@@ -949,7 +949,7 @@ class CloudSubscribe(_PluginBase):
     def run_scoped_strm_scan(self) -> dict:
         """Scan all explicitly configured cloud media roots without mutating the cloud."""
         from .core.cloud import CloudDriveCapability
-        from .utils.account_strm import enabled as scoped_enabled, DRIVE_NAMES, validate_origin
+        from .utils.account_strm import enabled as scoped_enabled, DRIVE_NAMES, playback_origin
         from .utils.scoped_scan import scan_account
         from .core.api.media_view import save_names
         from .utils.strm import StrmGenerator
@@ -970,8 +970,7 @@ class CloudSubscribe(_PluginBase):
             if not config.get("strm_proxy_enabled") or not config.get("strm_generate_enabled", True):
                 return {"status": "disabled", "drives": {}}
             port = int(config.get("strm_proxy_port", 0) or 0)
-            origin = validate_origin(StrmGenerator.with_port(
-                config.get("strm_base_url"), port), port)
+            origin = playback_origin(config.get("strm_base_url"), port)
             route = StrmGenerator.proxy_route_segment(config.get("strm_proxy_route", ""))
             local_root = config.get("local_resource_path") or ""
             if not local_root:
