@@ -1,4 +1,4 @@
-"""Bounded, add-only STRM reconciliation from an existing cloud media tree."""
+"""Bounded STRM reconciliation; only identical signed references may change origin."""
 from __future__ import annotations
 
 import os
@@ -7,13 +7,16 @@ import stat
 from dataclasses import dataclass, asdict
 from pathlib import Path, PurePosixPath
 
-from .account_strm import account_root, sign_path, ScopeError
+from urllib.parse import urlsplit
+
+from .account_strm import account_root, sign_path, ScopeError, parse_path, playback_origin
 
 
 @dataclass
 class ScanResult:
     created: int = 0
     unchanged: int = 0
+    updated: int = 0
     conflicts: int = 0
     invalid: int = 0
     read_failed: int = 0
@@ -35,7 +38,24 @@ def safe_name(value):
             and len(value.encode("utf-8")) <= 255)
 
 
-def _existing(fd, name, payload):
+def same_signed_reference(old, new):
+    """Only permit an origin change, never a different account/file/signature."""
+    try:
+        before, after = (urlsplit(value.decode("utf-8").strip()) for value in (old, new))
+        for value in (before, after):
+            if (value.scheme not in {"http", "https"} or not value.hostname
+                    or value.username is not None or value.password is not None
+                    or value.query or value.fragment):
+                return False
+            playback_origin(f"{value.scheme}://{value.netloc}")
+        route = after.path.split("/")[1]
+        parse_path(route, after.path)
+        return before.path == after.path
+    except (ValueError, IndexError, UnicodeError, TypeError):
+        return False
+
+
+def _existing(fd, name, payload, *, update_origin=False):
     try:
         existing = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
     except FileNotFoundError:
@@ -46,13 +66,18 @@ def _existing(fd, name, payload):
         st = os.fstat(existing)
         if not stat.S_ISREG(st.st_mode) or st.st_size > 8192:
             return "conflicts"
-        return "unchanged" if os.read(existing, 8193) == payload else "conflicts"
+        old = os.read(existing, 8193)
+        if old == payload:
+            return "unchanged"
+        if update_origin and st.st_nlink == 1 and same_signed_reference(old, payload):
+            return "origin_changed"
+        return "conflicts"
     finally:
         os.close(existing)
 
 
-def write_new(root, directories, name, content):
-    """Atomic create-if-absent, using directory FDs and no symlink traversal."""
+def write_new(root, directories, name, content, *, update_origin=False):
+    """Create a file or migrate its origin only with the exact same signed path."""
     if not all(safe_name(part) for part in (*directories, name)):
         raise ScopeError("Invalid local media path")
     payload = content.encode("utf-8")
@@ -69,8 +94,8 @@ def write_new(root, directories, name, content):
             child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
             os.close(fd)
             fd = child
-        existing = _existing(fd, name, payload)
-        if existing is not None:
+        existing = _existing(fd, name, payload, update_origin=update_origin)
+        if existing not in (None, "origin_changed"):
             return existing
         temp = ".strm-scan-" + secrets.token_hex(16)
         new = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=fd)
@@ -78,6 +103,15 @@ def write_new(root, directories, name, content):
             output.write(payload)
             output.flush()
             os.fsync(output.fileno())
+        if existing == "origin_changed":
+            # The scanner is serialized and Emby mounts STRM read-only.
+            # Re-read before replacing; refuse changed/mismatched/symlink targets.
+            verified = _existing(fd, name, payload, update_origin=True)
+            if verified != "origin_changed":
+                return verified or "conflicts"
+            os.replace(temp, name, src_dir_fd=fd, dst_dir_fd=fd)
+            temp = None
+            return "updated"
         try:
             os.link(temp, name, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
         except FileExistsError:
@@ -168,9 +202,10 @@ def scan_account(*, reader, reference, provider, key, root, cloud_root, origin, 
                                  str(values.get(reference.proxy_identifier) or ""))
                 output_name = Path(item.name).stem + ".strm"
                 value = origin + path
-                outcome = write_new(root, (*account_parts, *relative), output_name, value)
+                outcome = write_new(root, (*account_parts, *relative), output_name, value,
+                                    update_origin=True)
                 setattr(result, outcome, getattr(result, outcome) + 1)
-                if outcome in {"created", "unchanged"}:
+                if outcome in {"created", "unchanged", "updated"}:
                     if record_name is not None:
                         record_name(value, item.name)
                     if record_metadata is not None:
