@@ -1,0 +1,151 @@
+import asyncio
+import contextlib
+import importlib.util
+import json
+import sys
+import types
+from pathlib import Path
+from unittest.mock import Mock
+
+import httpx
+import pytest
+from starlette.requests import Request
+
+
+@pytest.fixture
+def adapter(monkeypatch):
+    prefix = '_test_emby302'
+    for name in (prefix, prefix+'.utils', prefix+'.core', prefix+'.core.api'):
+        package = types.ModuleType(name)
+        package.__path__ = []
+        monkeypatch.setitem(sys.modules, name, package)
+    def register(suffix, **attrs):
+        name = prefix + suffix
+        module = types.ModuleType(name)
+        module.__dict__.update(attrs)
+        monkeypatch.setitem(sys.modules, name, module)
+    class ScopeError(ValueError):
+        pass
+    class DownloadPolicyError(ValueError):
+        pass
+    def parse_path(route, path):
+        if path != '/d/v1/115/test/signed/reference':
+            raise ScopeError()
+        return '115', 'test', 'signed', 'reference'
+    def resolve_path(key, route, path, registry):
+        parse_path(route, path)
+        if key != b'test':
+            raise ScopeError()
+        return object(), 'file'
+    def validate_url(url, drive):
+        if url != 'https://cdn.115.com/test' or drive != '115':
+            raise DownloadPolicyError()
+    @contextlib.contextmanager
+    def name_lookup(*args, **kwargs):
+        yield lambda value: ('movie.mkv', 123)
+    register('.utils.account_strm', parse_path=parse_path, resolve_path=resolve_path, ScopeError=ScopeError)
+    register('.utils.download_guard', validate_url=validate_url, DownloadPolicyError=DownloadPolicyError)
+    register('.utils.scoped_scan', safe_name=lambda n: bool(n))
+    register('.core.api.media_view', name_lookup=name_lookup, rewrite_metadata=Mock(), media_size=lambda n: n)
+    register('.core.api.strm_proxy', StrmProxyApi=object)
+    repo = Path(__file__).resolve().parents[1]
+    source = repo / 'plugins.v2/cloudsubscribe/core/api/emby302.py'
+    name = prefix + '.core.api.emby302'
+    spec = importlib.util.spec_from_file_location(name, source)
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, name, module)
+    spec.loader.exec_module(module)
+    monkeypatch.delenv('CS_EMBY_TRUST_HEADER_REDIRECT', raising=False)
+    return module
+
+
+def request(path='/videos/123/stream', query='api_key=test-token&Static=true&MediaSourceId=source1', headers=()):
+    return Request({'type': 'http', 'method': 'GET', 'path': path, 'query_string': query.encode(),
+                    'headers': [(b'user-agent', b'fixture-player'), *headers], 'scheme': 'http',
+                    'server': ('fixture', 8097)})
+
+
+def source(**updates):
+    return {'Id': 'source1', 'ItemId': '123', 'Path': 'http://old-origin:9527/d/v1/115/test/signed/reference',
+            'SupportsDirectPlay': False, 'SupportsDirectStream': False, **updates}
+
+
+def setup(adapter, sources=None, status=200, location='https://cdn.115.com/test', resolver_status=302):
+    data = {'MediaSources': [source()] if sources is None else sources, 'PlaySessionId': 'session1'}
+    calls = []
+    def handler(req):
+        calls.append(req)
+        assert req.url.host == 'emby'
+        assert req.headers['x-emby-token'] == 'test-token'
+        return httpx.Response(status, json=data)
+    api = Mock()
+    api.handle_request.return_value = types.SimpleNamespace(status_code=resolver_status, headers={'Location': location})
+    owner = types.SimpleNamespace(_scoped_strm_key=b'test', _cloud_drive_registry={},
+                                  _get_component=lambda cls: api, get_data_path=lambda: '/tmp')
+    obj = adapter.ManagedPlayback(owner, 'http://emby:8096', 'd', '/strm', 'http://moviepilot:9527',
+                                  lambda root, path: None, transport=httpx.MockTransport(handler))
+    return obj, api, calls, data
+
+
+@pytest.mark.parametrize('name', ['stream','stream.mkv','original','original.mkv'])
+def test_signed_static_redirect_ignores_false_probe_flags(adapter, name):
+    obj, api, calls, _ = setup(adapter)
+    response = asyncio.run(obj.redirect(request('/videos/123/'+name), '123', name))
+    assert response.status_code == 302
+    assert response.headers['location'] == 'https://cdn.115.com/test'
+    assert len(calls) == 1
+    api.handle_request.assert_called_once_with({}, 'HEAD', {'User-Agent': 'fixture-player'},
+                                              scoped_path='/d/v1/115/test/signed/reference', redirect_only=True)
+
+
+def test_force_direct_for_verified_source(adapter):
+    obj, api, calls, data = setup(adapter)
+    def force(data, item):
+        for s in data['MediaSources']:
+            s['SupportsDirectPlay'] = True
+            s['DirectStreamUrl'] = f'/videos/{item}/stream?Static=true&MediaSourceId=source1'
+    asyncio.run(obj.prepare_info(request(), data, '123', b'{}', force))
+    assert data['MediaSources'][0]['SupportsDirectPlay']
+    assert 'api_key=test-token' in data['MediaSources'][0]['DirectStreamUrl']
+    assert data['MediaSources'][0]['Size'] == 123
+    api.handle_request.assert_not_called()
+
+
+@pytest.mark.parametrize('name,query', [('stream.m3u8','Static=true'),('stream','Static=false'),('stream','VideoCodec=h264'),('', 'Static=true')])
+def test_native_routes_are_not_redirected(adapter, name, query):
+    obj, api, calls, _ = setup(adapter)
+    assert asyncio.run(obj.redirect(request(query='api_key=test-token&'+query), '123', name)) is None
+    assert not calls
+    api.handle_request.assert_not_called()
+
+
+@pytest.mark.parametrize('sources', [[source(Path='https://invalid.example/forged')], [source(RequiresOpening=True)], [source(), source(Id='other')]])
+def test_invalid_or_ambiguous_reference(adapter, sources):
+    obj, api, calls, _ = setup(adapter, sources)
+    assert asyncio.run(obj.redirect(request(query='api_key=test-token&Static=true'), '123', 'stream')) is None
+    api.handle_request.assert_not_called()
+
+
+def test_auth_header_blocked_without_relay(adapter):
+    obj, api, calls, _ = setup(adapter)
+    response = asyncio.run(obj.redirect(request(headers=((b'x-emby-token',b'test-token'),)), '123', 'stream'))
+    assert response.status_code == 409
+    api.handle_request.assert_not_called()
+
+
+def test_bad_provider_url(adapter):
+    obj, api, calls, _ = setup(adapter, location='http://unapproved.example/test')
+    assert asyncio.run(obj.redirect(request(), '123', 'stream')).status_code == 502
+
+
+def test_provider_needs_headers_no_relay(adapter):
+    obj, api, calls, _ = setup(adapter, resolver_status=409)
+    assert asyncio.run(obj.redirect(request(), '123', 'stream')).status_code == 409
+    assert api.handle_request.call_args.kwargs['redirect_only'] is True
+
+
+def test_unauthenticated_no_lookup(adapter):
+    obj, api, calls, _ = setup(adapter)
+    assert asyncio.run(obj.redirect(request(query='Static=true'), '123', 'stream')) is None
+    assert not calls
+    api.handle_request.assert_not_called()
