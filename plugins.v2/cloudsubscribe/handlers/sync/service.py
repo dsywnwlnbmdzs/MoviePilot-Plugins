@@ -76,7 +76,7 @@ from ...core.media import (
 from ...drive.scanner import get_driver_definitions
 from ...utils import StrmGenerator, StrmTemplateError
 from ...utils.account_strm import (enabled as scoped_enabled, account_root, sign_path,
-                                   validate_origin, ScopeError)
+                                   playback_origin, ScopeError)
 from ...utils.cache import create_platform_ttl_cache
 from ...utils.share_expiry import (
     is_expired_share_error,
@@ -1233,8 +1233,7 @@ class SyncHandler:
                 raise StrmTemplateError("签名 STRM 需要启用私有播放监听")
             self._scoped_route = StrmGenerator.proxy_route_segment(get_val("strm_proxy_route", ""))
             try:
-                base = StrmGenerator.with_port(get_val("strm_base_url", StrmGenerator.DEFAULT_BASE_URL), port)
-                return validate_origin(base, port), "{base_url}/{scoped_path}"
+                return playback_origin(get_val("strm_base_url", StrmGenerator.DEFAULT_BASE_URL), port), "{base_url}/{scoped_path}"
             except (ScopeError, ValueError) as error:
                 raise StrmTemplateError("签名 STRM 的基址或端口无效") from error
         base_url = StrmGenerator.resolve_base_url(
