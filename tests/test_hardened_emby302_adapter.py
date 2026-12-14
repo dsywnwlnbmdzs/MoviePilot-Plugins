@@ -36,7 +36,7 @@ def adapter(monkeypatch):
         parse_path(route, path)
         if key != b'test':
             raise ScopeError()
-        return object(), 'file'
+        return registry['115'], 'file'
     def validate_url(url, drive):
         if url != 'https://cdn.115.com/test' or drive != '115':
             raise DownloadPolicyError()
@@ -80,7 +80,7 @@ def setup(adapter, sources=None, status=200, location='https://cdn.115.com/test'
         return httpx.Response(status, json=data)
     api = Mock()
     api.handle_request.return_value = types.SimpleNamespace(status_code=resolver_status, headers={'Location': location})
-    owner = types.SimpleNamespace(_scoped_strm_key=b'test', _cloud_drive_registry={},
+    owner = types.SimpleNamespace(_scoped_strm_key=b'test', _cloud_drive_registry={'115': types.SimpleNamespace(playback_scope='fixture')},
                                   _get_component=lambda cls: api, get_data_path=lambda: '/tmp')
     obj = adapter.ManagedPlayback(owner, 'http://emby:8096', 'd', '/strm', 'http://moviepilot:9527',
                                   lambda root, path: None, transport=httpx.MockTransport(handler))
@@ -185,3 +185,67 @@ def test_unauthenticated_no_lookup(adapter):
     assert asyncio.run(obj.redirect(request(query='Static=true'), '123', 'stream')) is None
     assert not calls
     api.handle_request.assert_not_called()
+
+
+def test_cache_reuses_authenticated_redirect(adapter):
+    obj, api, calls, _ = setup(adapter)
+    async def run():
+        for _ in range(3):
+            assert (await obj.redirect(request(), '123', 'stream')).status_code == 302
+    asyncio.run(run())
+    assert len(calls) == 1
+    api.handle_request.assert_called_once()
+
+
+def test_concurrent_requests_share_lookup(adapter):
+    obj, api, calls, _ = setup(adapter)
+    async def run():
+        responses = await asyncio.gather(*[obj.redirect(request(), '123', 'stream') for _ in range(8)])
+        assert all(r.status_code == 302 for r in responses)
+    asyncio.run(run())
+    assert len(calls) == 1
+    api.handle_request.assert_called_once()
+    assert not obj.pending
+
+
+def test_cache_invalidated_on_provider_change(adapter):
+    obj, api, calls, _ = setup(adapter)
+    async def run():
+        assert (await obj.redirect(request(), '123', 'stream')).status_code == 302
+        obj.owner._cloud_drive_registry['115'] = types.SimpleNamespace(playback_scope='new')
+        assert (await obj.redirect(request(), '123', 'stream')).status_code == 302
+    asyncio.run(run())
+    assert len(calls) == 2
+    assert api.handle_request.call_count == 2
+
+
+def test_cache_isolated_by_user_agent(adapter):
+    obj, api, calls, _ = setup(adapter)
+    async def run():
+        assert (await obj.redirect(request(), '123', 'stream')).status_code == 302
+        req = request()
+        req.scope['headers'] = [(b'user-agent', b'other-player')]
+        assert (await obj.redirect(req, '123', 'stream')).status_code == 302
+    asyncio.run(run())
+    assert len(calls) == 2
+
+
+def test_cache_isolated_by_token(adapter):
+    obj, api, calls, _ = setup(adapter)
+    async def run():
+        req = request()
+        assert (await obj.redirect(req, '123', 'stream')).status_code == 302
+        assert obj.cached_url(obj.cache_key(req, 'another-token', '123', 'source1')) is None
+    asyncio.run(run())
+
+
+def test_expired_cache_not_reused(adapter, monkeypatch):
+    obj, api, calls, _ = setup(adapter)
+    now = [1000.]
+    monkeypatch.setattr(adapter, 'monotonic', lambda: now[0])
+    async def run():
+        assert (await obj.redirect(request(), '123', 'stream')).status_code == 302
+        now[0] += 91
+        assert (await obj.redirect(request(), '123', 'stream')).status_code == 302
+    asyncio.run(run())
+    assert len(calls) == 2
