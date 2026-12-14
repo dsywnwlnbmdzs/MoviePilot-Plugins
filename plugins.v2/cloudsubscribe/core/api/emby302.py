@@ -15,7 +15,7 @@ from collections import OrderedDict
 from hashlib import sha256
 from time import monotonic, time
 from pathlib import Path
-from urllib.parse import parse_qsl, urlencode, urlsplit
+from urllib.parse import parse_qsl, urlsplit
 
 import httpx
 from starlette.responses import Response
@@ -25,6 +25,10 @@ from ...utils.download_guard import validate_url, DownloadPolicyError
 from ...utils.scoped_scan import safe_name
 from .media_view import name_lookup, rewrite_metadata, media_size
 from .strm_proxy import StrmProxyApi
+from ...vendor.embyreverseproxy.playback_core import (
+    client_origin, stream_url, device_digest, try_media_response,
+    event, record,
+)
 
 LOG = logging.getLogger("uvicorn.error")
 _ID = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
@@ -55,44 +59,17 @@ def token(request):
     return value if value and len(value) <= 2048 and all(33 <= ord(c) <= 126 for c in value) else None
 
 
-def client_origin(request):
-    # Derive the externally reachable origin from the current connection,
-    # not the Docker service URL, nor an untrusted forwarded-host header.
-    try:
-        host = request.headers.get("host")
-        if host is None:
-            host = request.url.netloc
-        scheme = request.scope.get("scheme", "http")
-        if scheme not in {"http", "https"} or not re.fullmatch(r"[A-Za-z0-9.\-:\[\]]+", host):
-            return None
-        parsed = urlsplit(f"{scheme}://{host}")
-        if not parsed.hostname or parsed.username or parsed.password:
-            return None
-        if parsed.port == 0:
-            return None
-        return f"{scheme}://{host}"
-    except (ValueError, TypeError):
-        return None
-
-
-def playback_url(item_id, sid, key, *, audio=False, session=None):
-    if not isinstance(item_id, str) or not _ID.fullmatch(item_id):
-        return None
-    if not isinstance(sid, str) or not _ID.fullmatch(sid):
-        return None
-    pairs = [("Static", "true"), ("MediaSourceId", sid), ("api_key", key)]
-    if isinstance(session, str) and _ID.fullmatch(session):
-        pairs.append(("PlaySessionId", session))
-    kind = "audio" if audio else "videos"
-    return f"/{kind}/{item_id}/stream?" + urlencode(pairs)
-
-
 def client_source_path(source, absolute):
     # Clients such as Infuse can use Path directly instead of DirectStreamUrl.
     source["Path"] = absolute
     source["Protocol"] = "Http"
     source["IsRemote"] = True
     source.pop("RequiredHttpHeaders", None)
+    public = urlsplit(absolute)
+    source["DirectStreamUrl"] = public.path + "?" + public.query
+    for field in ("EncoderPath", "ProbePath"):
+        if field in source:
+            source[field] = absolute
 
 
 def sensitive_headers(request):
@@ -128,22 +105,17 @@ def response_ok(data):
     return isinstance(data, dict) and data.get("ErrorCode") in (None, "", 0, "0") and isinstance(data.get("MediaSources"), list)
 
 
-def record(reason):
-    LOG.warning("EMBY302=%s", reason)
-
-
 def fallback(reason):
     record("FALLBACK_" + reason)
     return None
 
 
-def event(reason, code):
-    record(reason)
-    return Response(status_code=code, headers={"Cache-Control": "private, no-store",
-                                                "Referrer-Policy": "no-referrer"})
-
-
 class ManagedPlayback:
+    """Signed-source and authorization boundary; the vendor core owns playback."""
+    policy_errors = (DownloadPolicyError, ScopeError, ValueError, TypeError)
+    validate_url = staticmethod(validate_url)
+    client_token = staticmethod(token)
+
     def __init__(self, owner, emby, route, root, origin, read_strm, *, transport=None):
         self.owner, self.emby, self.route = owner, emby.rstrip("/"), route
         self.root, self.origin = Path(root), origin
@@ -158,13 +130,13 @@ class ManagedPlayback:
     def cache_key(self, request, key, item_id, sid):
         # Hash credentials; never log or persist the cache keys or URLs.
         return (sha256(key.encode()).digest(), item_id, sid,
-                request.headers.get("user-agent", ""))
+                request.headers.get("user-agent", ""), device_digest(request))
 
     @staticmethod
     def source_key(key):
         # Explicit source IDs identify the version regardless of the API/player
         # User-Agent. Unspecified versions retain the original client scope.
-        return key[:3] + (("" if key[2] else key[3]),)
+        return key[:3] + (("", b"") if key[2] else key[3:])
 
     def prime_sources(self, request, key, item_id, settings, sources, prepared):
         ids = query_values(request, "MediaSourceId")
@@ -278,13 +250,6 @@ class ManagedPlayback:
             self.cache.popitem(last=False)
 
     @staticmethod
-    def direct_response(location):
-        record("DIRECT_302")
-        return Response(status_code=302, headers={
-            "Location": location, "Cache-Control": "private, no-store",
-            "Referrer-Policy": "no-referrer"})
-
-    @staticmethod
     def log_native_route():
         record("FALLBACK_NATIVE_HLS")
 
@@ -337,9 +302,8 @@ class ManagedPlayback:
                         ref = self.reference(source)
                         if not ref:
                             continue
-                        url = playback_url(item, source.get("Id"), key,
-                                           audio=str(node.get("Type", "")).lower() == "audio"
-                                           or str(source.get("Type", "")).lower() == "audio")
+                        url = stream_url(item, source, key, prefix="/emby",
+                                         audio=str(node.get("Type", "")).lower() == "audio")
                         if not url:
                             continue
                         absolute = base + url
@@ -394,9 +358,11 @@ class ManagedPlayback:
                 if not ref:
                     continue
                 observed = lookup(ref[0])
+                filename = None
                 if isinstance(observed, tuple) and len(observed) == 2:
                     name, size = observed
                     if safe_name(name):
+                        filename = name
                         source["Name"] = ("115" if ref[2] == "115" else "夸克") + " | " + name
                     if media_size(size):
                         source["Size"] = size
@@ -408,26 +374,16 @@ class ManagedPlayback:
                 # Reuse upstream's original DirectPlay and relative stream URL
                 # logic, scoped to this verified source instead of every source.
                 upstream_direct_play({"MediaSources": [source]}, item_id)
-                url = source.get("DirectStreamUrl")
-                if not isinstance(url, str) or not url.startswith(("/videos/", "/audio/")):
+                url = stream_url(item_id, source, key, prefix="/emby",
+                                 session=data.get("PlaySessionId"), filename=filename)
+                if not url:
                     continue
-                p = urlsplit(url)
-                pairs = parse_qsl(p.query, keep_blank_values=True)
-                session = data.get("PlaySessionId")
-                if isinstance(session, str) and _ID.fullmatch(session):
-                    pairs.append(("PlaySessionId", session))
-                # Browser/video clients without auth headers can use the normal
-                # same-origin Emby API key. Never propagate it to the CDN.
-                pairs.append(("api_key", key))
-                source["DirectStreamUrl"] = p.path + "?" + urlencode(pairs)
-                # Save the original reference before rewriting the public DTO.
+                # Cache the unmodified signed reference, not the client URL.
                 prepared.append((source["Id"], source["Path"], ref))
+                source["DirectStreamUrl"] = url
                 source.pop("RequiredHttpHeaders", None)
                 if base:
-                    client_source_path(source, base + source["DirectStreamUrl"])
-                    for field in ("EncoderPath", "ProbePath"):
-                        if self.reference({"Path": source.get(field)}) == ref:
-                            source[field] = source["Path"]
+                    client_source_path(source, base + url)
                     record("CLIENT_PATH_8097")
         self.prime_sources(request, key, item_id, settings, data["MediaSources"], prepared)
         record("INFO_DIRECT_READY" if prepared else "INFO_NO_SIGNED_SOURCE")
@@ -466,7 +422,7 @@ class ManagedPlayback:
         except (httpx.HTTPError, ValueError, UnicodeError):
             return None
 
-    async def redirect(self, request, item_id, name):
+    def playback_context(self, request, item_id, name):
         if not _ID.fullmatch(item_id):
             return fallback("INVALID_ITEM")
         # DDSRem owns MEDIA_ROUTES and NON_MEDIA_NAMES. Do not add a second
@@ -483,30 +439,16 @@ class ManagedPlayback:
         sid = ids[0] if ids else ""
         if sensitive_headers(request) and not self.header_redirect:
             return event("CLIENT_AUTH_HEADER_REDIRECT_NOT_ENABLED", 409)
-        cache_key = self.cache_key(request, key, item_id, sid)
-        location = self.cached_url(cache_key)
-        if location:
-            record("CACHE_HIT")
-            return self.direct_response(location)
-        # Concurrent probe/range requests for the same authenticated source
-        # share one lookup. Keep the lock table bounded by active requests.
-        gate, count = self.pending.get(cache_key, (asyncio.Lock(), 0))
-        self.pending[cache_key] = (gate, count + 1)
-        try:
-            async with gate:
-                location = self.cached_url(cache_key)
-                if location:
-                    record("CACHE_HIT")
-                    return self.direct_response(location)
-                return await self.resolve(request, item_id, sid, key, cache_key)
-        finally:
-            _, count = self.pending[cache_key]
-            if count == 1:
-                self.pending.pop(cache_key, None)
-            else:
-                self.pending[cache_key] = (gate, count - 1)
+        return key, sid
 
-    async def resolve(self, request, item_id, sid, key, cache_key):
+    async def redirect(self, request, item_id, name):
+        # Compatibility entry for boundary-level tests; the HTTP route invokes
+        # this same vendor pipeline directly with its lifecycle CDN pool.
+        state = getattr(request.scope.get("app"), "state", None)
+        return await try_media_response(request, item_id, name, self,
+                                        cdn_client=getattr(state, "http_client_cdn", None))
+
+    async def source_for(self, request, item_id, sid, key, cache_key):
         cached = self.cached_source(cache_key)
         source_expires = None
         if cached:
@@ -526,26 +468,10 @@ class ManagedPlayback:
                 # Let native Emby handle its selected source. The adapter must
                 # not substitute a different disk or version to obtain a 302.
                 return fallback("NO_SIGNED_SOURCE")
-        try:
-            stamp = self.provider_stamp(ref)
-            started = monotonic()
-            api = self.owner._get_component(StrmProxyApi)
-            ua = request.headers.get("user-agent", "")
-            result = await asyncio.to_thread(
-                api.handle_request, {}, "HEAD", {"User-Agent": ua},
-                scoped_path=ref[1], redirect_only=True)
-            LOG.warning("EMBY302_TIMING=RESOLVER_MS:%d", (monotonic()-started)*1000)
-            if result.status_code != 302:
-                LOG.warning("EMBY302_RESOLVER_STATUS=%d", result.status_code)
-                return event("RESOLVER_NOT_REDIRECTABLE", result.status_code if result.status_code in (404, 409, 502, 503) else 502)
-            location = result.headers.get("Location")
-            validate_url(location, ref[2])
-            # Invalidate an in-flight resolution if the account changed.
-            if self.provider_stamp(ref) != stamp:
-                return event("ACCOUNT_CHANGED", 409)
-            self.remember_url(cache_key, location, ref, stamp, source_expires)
-            return self.direct_response(location)
-        except (DownloadPolicyError, ScopeError, ValueError, TypeError):
-            return event("UNAPPROVED_REDIRECT", 502)
-        except Exception:
-            return event("RESOLVER_FAILED", 502)
+        return ref, source_expires
+
+    async def download_link(self, ref, headers):
+        api = self.owner._get_component(StrmProxyApi)
+        return await asyncio.to_thread(
+            api.handle_request, {}, "HEAD", headers,
+            scoped_path=ref[1], redirect_only=True)

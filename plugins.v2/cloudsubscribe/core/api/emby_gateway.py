@@ -272,4 +272,6 @@ def start_for(owner):
     deletion = DeletionSupport(emby, strm_origin, listener.port, root, route,
         configured_hosts(), delete_owner=owner)
     managed = ManagedPlayback(owner, emby, route, root, strm_origin, read_strm)
-    return GatewayServer(PrivateProxy(create_app(emby, managed_playback=managed), deletion), port)
+    app = create_app(emby, managed_playback=managed,
+                     external_player_url=os.getenv("CS_EMBY_EXTERNAL_PLAYERS", "1") == "1")
+    return GatewayServer(PrivateProxy(app, deletion), port)

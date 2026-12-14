@@ -54,6 +54,13 @@ def adapter(monkeypatch):
     register('.core.api.media_view', name_lookup=name_lookup, rewrite_metadata=Mock(), media_size=lambda n: n)
     register('.core.api.strm_proxy', StrmProxyApi=object)
     repo = Path(__file__).resolve().parents[1]
+    vendor = repo / 'plugins.v2/cloudsubscribe/vendor'
+    for suffix, directory in (('.vendor', vendor), ('.vendor.embyreverseproxy', vendor / 'embyreverseproxy')):
+        package = types.ModuleType(prefix + suffix)
+        package.__path__ = [str(directory)]
+        monkeypatch.setitem(sys.modules, prefix + suffix, package)
+    for suffix in ('.vendor.embyreverseproxy.playback_core', '.vendor.embyreverseproxy.upstream_proxy', '.vendor.embyreverseproxy.external_players'):
+        monkeypatch.delitem(sys.modules, prefix + suffix, raising=False)
     source = repo / 'plugins.v2/cloudsubscribe/core/api/emby302.py'
     name = prefix + '.core.api.emby302'
     spec = importlib.util.spec_from_file_location(name, source)
@@ -494,6 +501,7 @@ def test_infuse_path_uses_connected_origin(adapter, host, scheme):
         assert source['Protocol'] == 'Http'
         assert source['IsRemote'] is True
         assert 'moviepilot:9527' not in source['Path']
+        assert urlsplit(source['Path']).path == '/emby/videos/123/stream.mkv'
         # Infuse requests the absolute Path. The signed original was cached
         # before the DTO was rewritten, so no extra Emby round-trip is needed.
         p = urlsplit(source['Path'])

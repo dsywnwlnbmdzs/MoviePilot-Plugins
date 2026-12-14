@@ -1,9 +1,11 @@
 from base64 import b64decode, b64encode, urlsafe_b64encode
 from re import IGNORECASE, compile as re_compile
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 from fastapi import Request
+
+from .playback_core import client_origin, stream_url, external_signature
 
 
 EXTERNAL_PLAYERS: Dict[str, Dict[str, str]] = {
@@ -88,15 +90,6 @@ def build_external_player_script(player_keys: List[str]) -> Optional[str]:
   var PLAYERS=["""
         + players_json
         + """];
-  var ICON_BASE='https://emby-external-url.7o7o.cc/embyWebAddExternalUrl/icons';
-  var ICON_MAP={
-    potplayer:'icon-PotPlayer',vlc:'icon-VLC',iina:'icon-IINA',
-    infuse:'icon-infuse',mpv:'icon-MPV',nplayer:'icon-NPlayer',
-    omniplayer:'icon-OmniPlayer',figplayer:'icon-FigPlayer',
-    senplayer:'icon-SenPlayer',fileball:'icon-Fileball',
-    stellarplayer:'icon-StellarPlayer',mxplayer:'icon-MXPlayer',mxplayerpro:'icon-MXPlayer',
-    ddplay:'icon-DDPlay'
-  };
   function makeBtn(p,url,title){
     var btn=document.createElement('button');
     btn.type='button';
@@ -106,17 +99,8 @@ def build_external_player_script(player_keys: List[str]) -> Optional[str]:
     content.className='detailButton-content';
     var icon=document.createElement('i');
     icon.className='md-icon detailButton-icon button-icon button-icon-left';
-    var iconFile=ICON_MAP[p.key];
-    if(iconFile){
-      icon.textContent='\\u3000';
-      icon.style.backgroundImage='url('+ICON_BASE+'/'+iconFile+'.webp)';
-      icon.style.backgroundRepeat='no-repeat';
-      icon.style.backgroundSize='100% 100%';
-      icon.style.fontSize='1.4em';
-    } else {
-      icon.classList.add('material-icons');
-      icon.textContent='open_in_new';
-    }
+    icon.classList.add('material-icons');
+    icon.textContent='open_in_new';
     var span=document.createElement('span');
     span.className='button-text';
     span.textContent=p.name;
@@ -224,18 +208,9 @@ def build_stream_url_for_item(
 
     :return str: 完整的流地址 URL
     """
-    host_header = request.headers.get("host") or ""
-    scheme = request.headers.get("x-forwarded-proto") or request.url.scheme or "http"
-    base_url = f"{scheme}://{host_header}" if host_header else emby_host
-
-    container = source.get("Container", "mp4")
-    source_id = quote(source.get("Id", ""), safe="")
-    media_type = str(source.get("Type", "")).lower()
-    prefix = "audio" if media_type == "audio" else "videos"
-    return (
-        f"{base_url}/emby/{prefix}/{item_id}/stream.{container}"
-        f"?Static=true&MediaSourceId={source_id}&api_key={api_key}"
-    )
+    base = client_origin(request)
+    path = stream_url(item_id, source, api_key, prefix="/emby")
+    return base + path if base and path else ""
 
 
 def inject_external_urls(
@@ -267,6 +242,11 @@ def inject_external_urls(
         external_urls = []
         data["ExternalUrls"] = external_urls
 
+    external_urls = [entry for entry in external_urls if not (isinstance(entry, dict)
+                     and isinstance(entry.get("Name"), str)
+                     and entry["Name"].split(":", 1)[0] in EXTERNAL_PLAYERS)]
+    data["ExternalUrls"] = external_urls
+
     user_data = data.get("UserData")
     position_ticks = 0
     if isinstance(user_data, dict):
@@ -283,6 +263,8 @@ def inject_external_urls(
         stream_url = build_stream_url_for_item(
             request, emby_host, item_id, source, api_key
         )
+        if not stream_url:
+            continue
         sub_url = _get_sub_url(stream_url, source, api_key)
         display_title = _get_display_title(source)
         source_name = source.get("Name") or display_title or ""
@@ -425,15 +407,16 @@ def _position_parts(position_ticks: int) -> Tuple[int, int, str]:
 
 
 def _wrap_redirect(request: Request, raw_url: str) -> str:
-    host_header = request.headers.get("host") or ""
-    scheme = request.headers.get("x-forwarded-proto") or request.url.scheme or "http"
-    server_addr = (
-        f"{scheme}://{host_header}"
-        if host_header
-        else str(request.base_url).rstrip("/")
-    )
+    base = client_origin(request)
+    state = getattr(request.scope.get("app"), "state", None)
+    secret = getattr(state, "external_link_key", None)
+    if not base or not secret:
+        return ""
     encoded = b64encode(raw_url.encode("utf-8")).decode("ascii")
-    return f"{server_addr}{REDIRECT_PATH}?link={quote(encoded, safe='')}"
+    if len(encoded) > 32768:
+        return ""
+    sig = external_signature(secret, encoded)
+    return f"{base}{REDIRECT_PATH}?link={quote(encoded, safe='')}&sig={sig}"
 
 
 def _get_os_type(user_agent: str) -> str:
@@ -466,7 +449,8 @@ def _get_sub_url(stream_url: str, source: Dict[str, Any], api_key: str) -> str:
     if not isinstance(streams, list):
         return ""
     source_id = source.get("Id", "")
-    base = stream_url.split("/stream.", 1)[0]
+    parsed = urlsplit(stream_url)
+    base = f"{parsed.scheme}://{parsed.netloc}" + parsed.path.rsplit("/", 1)[0]
 
     preferred_idx: Optional[int] = None
     fallback_idx: Optional[int] = None
@@ -484,7 +468,12 @@ def _get_sub_url(stream_url: str, source: Dict[str, Any], api_key: str) -> str:
     sub_idx = preferred_idx if preferred_idx is not None else fallback_idx
     if sub_idx is None:
         return ""
-    codec = str((streams[sub_idx] or {}).get("Codec") or "srt")
+    stream = streams[sub_idx] or {}
+    index = stream.get("Index")
+    sub_idx = index if type(index) is int and index >= 0 else sub_idx
+    codec = str(stream.get("Codec") or "srt")
+    if not re_compile(r"[A-Za-z0-9]{1,12}\Z").fullmatch(codec):
+        codec = "srt"
     api_part = f"?api_key={quote(api_key or '', safe='')}" if api_key else ""
     return (
         f"{base}/{quote(str(source_id), safe='')}/Subtitles/{sub_idx}/Stream.{codec}"

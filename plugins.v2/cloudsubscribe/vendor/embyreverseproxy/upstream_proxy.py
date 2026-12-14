@@ -1,15 +1,13 @@
-from asyncio import Lock, gather
+from asyncio import gather
 from contextlib import asynccontextmanager
 from http.cookiejar import CookieJar, DefaultCookiePolicy
 import logging
-from hashlib import sha256
+from secrets import token_bytes
 from re import IGNORECASE, compile as re_compile, search as re_search, sub as re_sub
-from time import monotonic
 from typing import Any, Dict, List, Optional, Tuple, Union
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
-from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import (
     JSONResponse,
     RedirectResponse,
@@ -20,8 +18,6 @@ from httpx import (
     AsyncClient,
     Limits,
     Response as HttpxResponse,
-    Timeout,
-    TimeoutException,
 )
 from starlette.requests import ClientDisconnect
 from websockets import connect
@@ -50,29 +46,10 @@ from .external_players import (
     REDIRECT_PATH,
     build_external_player_script,
     decode_redirect_link,
-    extract_api_key,
     inject_external_urls,
 )
 
-PLAYBACK_URL_CACHE_TTL_SECONDS = 90
-PLAYBACK_USER_CACHE_TTL_SECONDS = 300
-PLAYBACK_URL_CACHE_MAX_SIZE = 500
-PLAYBACK_STRM_CACHE_TTL_SECONDS = 300
-REDIRECT_RESOLVE_TIMEOUTS = ((3.0, 10.0), (3.0, 15.0), (5.0, 20.0))
-
-CACHE_KEY_HEADERS = (
-    "authorization",
-    "cookie",
-    "x-emby-token",
-    "user-agent",
-    "x-emby-device-id",
-    "x-emby-device-name",
-    "x-emby-client",
-    "x-emby-client-version",
-    "x-device-id",
-    "x-device-name",
-    "x-client",
-)
+from .playback_core import try_media_response, valid_external_link, client_origin
 
 HOP_BY_HOP_HEADERS = frozenset(
     {
@@ -309,11 +286,12 @@ def create_app(
     :return FastAPI: 配置好的 FastAPI 应用实例
     """
     emby_host = emby_host.rstrip("/")
-    pin_rules = pin_rules or []
+    if managed_playback is None or pin_rules:
+        raise ValueError("CloudSubscribe requires the signed playback boundary; arbitrary pin rules are not supported")
     media_source_path_prefixes = _normalize_media_source_path_prefixes(
         media_source_path_prefixes or []
     )
-    if external_player_url and managed_playback is None:
+    if external_player_url:
         _player_keys = (
             [k for k in external_player_list if k in EXTERNAL_PLAYERS]
             if external_player_list
@@ -411,51 +389,6 @@ def create_app(
             return html[: m2.end()] + scripts + html[m2.end() :]
         return None
 
-    def _media_sources_indicate_strm(data: Dict[str, Any]) -> bool:
-        """
-        根据 PlaybackInfo JSON 判断是否为 STRM
-        Emby 解析 .strm 后 Path 变为文件内的实际地址（HTTP URL），
-        因此通过 Protocol=Http + IsRemote=True 来识别
-
-        :param data: PlaybackInfo 解析后的字典
-        :return: 若任一 MediaSource 为 STRM 解析后的远程源则为 True
-        """
-        sources = data.get("MediaSources")
-        if not isinstance(sources, list):
-            return False
-        for ms in sources:
-            if not isinstance(ms, dict):
-                continue
-            if ms.get("IsRemote") is True and ms.get("Protocol") == "Http":
-                return True
-        return False
-
-    def _media_sources_match_pin_rules(
-        data: Dict[str, Any], rules: List[Tuple[str, str]]
-    ) -> bool:
-        """
-        判断 PlaybackInfo 中是否有 MediaSource 的 Path 经 pin_rules 替换后变为 HTTP URL
-
-        :param data: PlaybackInfo 解析后的字典
-        :param rules: 顶置路径规则列表
-        :return: 若任一 MediaSource 命中规则且替换结果为 HTTP URL 则为 True
-        """
-        if not rules:
-            return False
-        sources = data.get("MediaSources")
-        if not isinstance(sources, list):
-            return False
-        for ms in sources:
-            if not isinstance(ms, dict):
-                continue
-            path = ms.get("Path")
-            if not isinstance(path, str):
-                continue
-            replaced = _apply_pin_rules(path, rules)
-            if replaced != path and replaced.startswith(("http://", "https://")):
-                return True
-        return False
-
     def _apply_force_direct_play_to_media_sources(
         data: Dict[str, Any], item_id: str
     ) -> None:
@@ -501,35 +434,26 @@ def create_app(
         FastAPI 生命周期管理器：创建共享 httpx 客户端及缓存，关闭时清理资源
         """
         limits = Limits(max_keepalive_connections=20, keepalive_expiry=30.0)
-        # A managed deployment never follows arbitrary Emby redirects or
-        # shares upstream cookies between unrelated authenticated users.
+        # Separate pools: Emby credentials never enter the CDN client, and
+        # provider cookies cannot be shared with another playback request.
         app.state.http_client_follow = AsyncClient(
-            follow_redirects=managed_playback is None, limits=limits,
-            trust_env=False, cookies=CookieJar(policy=_NoCookies()))
+            follow_redirects=False, limits=limits, trust_env=False,
+            cookies=CookieJar(policy=_NoCookies()))
         app.state.http_client_no_follow = AsyncClient(
-            follow_redirects=False, limits=limits,
-            trust_env=False, cookies=CookieJar(policy=_NoCookies()))
-        app.state.playback_url_cache = {}
-        app.state.playback_cache_order = []
-        app.state.playback_cache_lock = Lock()
-        app.state.strm_source_cache = {}
-        app.state.strm_source_lock = Lock()
-        app.state.playback_user_cache = {}
-        app.state.playback_user_lock = Lock()
-        yield
-        await app.state.http_client_follow.aclose()
-        await app.state.http_client_no_follow.aclose()
+            follow_redirects=False, limits=limits, trust_env=False,
+            cookies=CookieJar(policy=_NoCookies()))
+        app.state.http_client_cdn = AsyncClient(
+            follow_redirects=False, limits=limits, trust_env=False,
+            cookies=CookieJar(policy=_NoCookies()))
+        try:
+            yield
+        finally:
+            await app.state.http_client_cdn.aclose()
+            await app.state.http_client_follow.aclose()
+            await app.state.http_client_no_follow.aclose()
 
     app = FastAPI(lifespan=lifespan)
-
-    if managed_playback is None:
-        app.add_middleware(
-            CORSMiddleware,
-            allow_origins=["*"],
-            allow_credentials=True,
-            allow_methods=["*"],
-            allow_headers=["*"],
-        )
+    app.state.external_link_key = token_bytes(32)
 
     @app.middleware("http")
     async def path_to_lower_middleware(request: Request, call_next):
@@ -570,279 +494,19 @@ def create_app(
             and not k.lower().startswith("x-forwarded-")
         }
 
-    def _real_client_ip(request: Request) -> str:
-        """
-        获取真实客户端 IP
-
-        若 MoviePilot 前置有反向代理（nginx/Cloudflare 等），
-        `request.client.host` 会是上游代理的 IP，导致局域网内所有用户看起来
-        都来自同一 IP。优先读取 `X-Forwarded-For` / `X-Real-IP` 恢复真实 IP
-
-        :param request: 当前请求
-        :return: 客户端 IP 字符串，取不到时返回空串
-        """
-        xff = request.headers.get("x-forwarded-for")
-        if xff:
-            return xff.split(",", 1)[0].strip()
-        xri = request.headers.get("x-real-ip")
-        if xri:
-            return xri.strip()
-        return request.client.host if request.client else ""
-
-    def _playback_user_key(request: Request, item_id: str) -> Tuple[str, str, str]:
-        """
-        构造用于关联 PlaybackInfo → Stream 的复合 key
-
-        Stream 请求通常不携带任何 Emby 认证字段，但与其前置的 PlaybackInfo
-        来自同一浏览器/设备，因此可以用 (client_ip, user_agent, item_id)
-        三元组作为稳定关联键。同一设备下多用户互不影响：不同用户的
-        PlaybackInfo 分属不同 item_id 的播放动作，不会相互覆盖
-
-        :param request: 当前请求
-        :param item_id: 媒体项 ID
-        :return: 复合 key
-        """
-        ip = _real_client_ip(request)
-        ua = request.headers.get("user-agent", "")
-        return ip, ua, item_id
-
-    def _header_hash(request: Request) -> str:
-        """
-        对缓存 key 白名单内的请求头做稳定序列化并哈希，用于区分认证/设备
-
-        :param request: 当前请求
-        :return: 十六进制摘要字符串
-        """
-        parts = []
-        for name in sorted(CACHE_KEY_HEADERS):
-            value = request.headers.get(name)
-            if value is not None:
-                parts.append(f"{name}:{value}")
-        return sha256("\n".join(parts).encode("utf-8")).hexdigest()
-
     async def _handle_media(
         request: Request, item_id: str, name: str = ""
     ) -> Union[RedirectResponse, StreamingResponse, JSONResponse, Response]:
-        """
-        处理媒体路由：尝试 302 重定向（PlaybackInfo 或 STRM 缓存），失败则走通用反向代理
-
-        :param request: 当前请求
-        :param item_id: 媒体项 ID
-        :param name: 路径中的名称（未使用，由路由匹配）
-        :return: 重定向、流式响应或错误 JSON
-        """
+        # Retain DDSRem's route and auxiliary-API matching. One playback
+        # pipeline owns cache lookup, source resolution, final HEAD and 302.
         if name.lower() in NON_MEDIA_NAMES:
             return await _reverse_proxy(request)
-        if managed_playback is not None:
-            response = await managed_playback.redirect(request, item_id, name)
-            if response is not None:
-                return response
-            return await _reverse_proxy(request)
-        api_key = extract_api_key(request)
-        resp = await _try_media_response(item_id, api_key, request)
-        if resp:
-            return resp
+        response = await try_media_response(
+            request, item_id, name, managed_playback,
+            cdn_client=request.app.state.http_client_cdn)
+        if response is not None:
+            return response
         return await _reverse_proxy(request)
-
-    async def _resolve_redirect(
-        client: AsyncClient,
-        url: str,
-        headers: Dict[str, str],
-        user_id: Optional[str] = None,
-    ) -> str:
-        """
-        跟随重定向链，返回最终 URL
-
-        :param client: 共享的 httpx 客户端（follow_redirects=True）
-        :param url: 起始 URL
-        :param headers: 请求头
-        :param user_id: Emby 用户 ID，可为 None
-        :return: 最终 URL；失败时返回原始 url
-        """
-        if user_id:
-            headers = {**headers, "X-Emby-UserId": user_id}
-        max_attempts = len(REDIRECT_RESOLVE_TIMEOUTS)
-        for attempt, (connect_timeout, read_timeout) in enumerate(
-            REDIRECT_RESOLVE_TIMEOUTS, 1
-        ):
-            try:
-                resp = await client.head(
-                    url,
-                    headers=headers,
-                    timeout=Timeout(read_timeout, connect=connect_timeout),
-                )
-                return str(resp.url)
-            except TimeoutException as e:
-                if attempt >= max_attempts:
-                    logger.warning(
-                        "解析重定向超时，使用原始 URL: %s (%s)",
-                        url,
-                        type(e).__name__,
-                        exc_info=True,
-                    )
-                    return url
-                logger.info(
-                    "解析重定向超时，准备重试: url=%s, attempt=%s/%s, connect=%ss, read=%ss, error=%s",
-                    url,
-                    attempt,
-                    max_attempts,
-                    connect_timeout,
-                    read_timeout,
-                    type(e).__name__,
-                )
-            except Exception:
-                logger.warning("解析重定向失败，使用原始 URL: %s", url, exc_info=True)
-                return url
-        return url
-
-    def _apply_pin_rules(url_or_path: str, rules: List[Tuple[str, str]]) -> str:
-        """
-        对 PlaybackInfo 返回的 Path（URL 或路径）应用顶置规则：匹配前缀则替换为目标 URL
-
-        :param url_or_path: 完整 URL 或路径字符串
-        :param rules: 顶置规则列表 (路径前缀, 目标URL)
-        :return: 替换后的 URL，未命中则返回原串
-        """
-        if not url_or_path or not rules:
-            return url_or_path
-        path_component: str
-        original_query: str = ""
-        if url_or_path.startswith(("http://", "https://")):
-            parsed = urlparse(url_or_path)
-            path_component = parsed.path or "/"
-            original_query = parsed.query or ""
-        else:
-            path_component = (
-                url_or_path if url_or_path.startswith("/") else "/" + url_or_path
-            )
-        for path_prefix, target_url in rules:
-            if path_component != path_prefix and not path_component.startswith(
-                path_prefix + "/"
-            ):
-                continue
-            suffix = path_component[len(path_prefix) :].lstrip("/")
-            base = target_url.rstrip("/")
-            new_url = base + ("/" + suffix if suffix else "")
-            if original_query:
-                new_url += "?" + original_query
-            return new_url
-        return url_or_path
-
-    async def _try_media_response(
-        item_id: str, api_key: Optional[str], request: Request
-    ) -> Optional[RedirectResponse]:
-        """
-        尝试获取媒体文件真实地址并返回 302 重定向
-        优先级：已解析 URL 缓存 → PlaybackInfo 实时查询 → STRM 源缓存
-
-        :param item_id: 媒体项 ID
-        :param api_key: Emby API Key，可为 None
-        :param request: 当前请求
-        :return: 302 重定向响应，或 None 表示回退到反向代理
-        """
-        media_source_id = request.query_params.get("MediaSourceId") or ""
-
-        user_key = _playback_user_key(request, item_id)
-        user_cache = request.app.state.playback_user_cache
-        user_id: Optional[str] = None
-        async with request.app.state.playback_user_lock:
-            user_entry = user_cache.get(user_key)
-            if user_entry:
-                uid, user_expiry = user_entry
-                if monotonic() < user_expiry:
-                    user_id = uid
-                else:
-                    user_cache.pop(user_key, None)
-
-        cache_key = (
-            item_id,
-            media_source_id,
-            user_id or "",
-            _header_hash(request),
-        )
-        cache = request.app.state.playback_url_cache
-        order = request.app.state.playback_cache_order
-        lock = request.app.state.playback_cache_lock
-
-        cached_final_url = None
-        async with lock:
-            if cache_key in cache:
-                final_url, expiry_ts = cache[cache_key]
-                if monotonic() < expiry_ts:
-                    cached_final_url = final_url
-                else:
-                    del cache[cache_key]
-                    try:
-                        order.remove(cache_key)
-                    except ValueError:
-                        pass
-        if cached_final_url is not None:
-            logger.debug("PlaybackInfo 使用缓存: item_id=%s", item_id)
-            return RedirectResponse(url=cached_final_url, status_code=302)
-
-        http_path = None
-
-        if api_key:
-            url = f"{emby_host}/Items/{item_id}/PlaybackInfo?X-Emby-Token={api_key}"
-            client_follow = request.app.state.http_client_follow
-            try:
-                resp = await client_follow.post(url, timeout=10)
-                resp.raise_for_status()
-                data = resp.json()
-            except Exception:
-                logger.warning(
-                    "PlaybackInfo 请求失败: item_id=%s", item_id, exc_info=True
-                )
-                data = {}
-            for source in data.get("MediaSources", []):
-                sid = source.get("Id", "")
-                if media_source_id and sid != media_source_id:
-                    continue
-                path = source.get("Path", "")
-                path = _apply_pin_rules(path, pin_rules)
-                if path.startswith(("http://", "https://")):
-                    http_path = path
-                    break
-
-        if not http_path:
-            strm_cache = request.app.state.strm_source_cache
-            strm_lock = request.app.state.strm_source_lock
-            async with strm_lock:
-                entry = strm_cache.get(item_id)
-            if entry:
-                sources_map, expiry_ts = entry
-                if monotonic() < expiry_ts:
-                    if media_source_id and media_source_id in sources_map:
-                        http_path = sources_map[media_source_id]
-                    elif sources_map:
-                        http_path = next(iter(sources_map.values()))
-                    if http_path:
-                        logger.debug("使用 STRM 源缓存: item_id=%s", item_id)
-
-        if not http_path:
-            return None
-
-        client_follow = request.app.state.http_client_follow
-        fwd_headers = _build_forward_headers(request)
-        final_url = await _resolve_redirect(
-            client_follow, http_path, fwd_headers, user_id
-        )
-
-        async with lock:
-            now = monotonic()
-            expiry = now + PLAYBACK_URL_CACHE_TTL_SECONDS
-            expired = [k for k in order if cache.get(k) and cache[k][1] < now]
-            for k in expired:
-                cache.pop(k, None)
-            order[:] = [k for k in order if k not in frozenset(expired)]
-            while len(cache) >= PLAYBACK_URL_CACHE_MAX_SIZE and order:
-                oldest = order.pop(0)
-                cache.pop(oldest, None)
-            cache[cache_key] = (final_url, expiry)
-            order.append(cache_key)
-
-        logger.info("302 重定向: item_id=%s -> %s", item_id, final_url)
-        return RedirectResponse(url=final_url, status_code=302)
 
     for route in MEDIA_ROUTES:
         app.api_route(route, methods=["GET", "HEAD"], response_model=None)(
@@ -864,7 +528,7 @@ def create_app(
             backend_url += f"?{qs}"
 
         try:
-            async with connect(backend_url) as ws_backend:
+            async with connect(backend_url, proxy=None) as ws_backend:
 
                 async def client_to_backend() -> None:
                     """
@@ -982,35 +646,26 @@ def create_app(
                     "detail": "System/Info 请求失败",
                 },
             )
-        origin_port = body.get("WebSocketPortNumber")
-        if origin_port is not None:
-            current_port = _current_port(request)
-            try:
-                origin_port = int(origin_port)
-            except (TypeError, ValueError):
-                origin_port = None
-            if origin_port is not None:
-                body["WebSocketPortNumber"] = current_port
-                if body.get("HttpServerPortNumber") is not None:
-                    body["HttpServerPortNumber"] = current_port
-                for key in ("LocalAddresses", "RemoteAddresses"):
-                    if isinstance(body.get(key), list):
-                        body[key] = [
-                            str(s).replace(str(origin_port), str(current_port))
-                            for s in body[key]
-                        ]
-                for key in ("LocalAddress", "WanAddress"):
-                    if body.get(key) is not None:
-                        body[key] = str(body[key]).replace(
-                            str(origin_port), str(current_port)
-                        )
+        base = client_origin(request)
+        if base:
+            parsed = urlparse(base)
+            port = parsed.port or (443 if parsed.scheme == "https" else 80)
+            for key in ("WebSocketPortNumber", "HttpServerPortNumber"):
+                if key in body:
+                    body[key] = port
+            for key in ("LocalAddress", "WanAddress"):
+                if key in body:
+                    body[key] = base
+            for key in ("LocalAddresses", "RemoteAddresses"):
+                if isinstance(body.get(key), list):
+                    body[key] = [base] if body[key] else []
         excluded = HOP_BY_HOP_HEADERS | {"content-length", "content-encoding"}
         resp_headers = {
             k: v for k, v in resp.headers.multi_items() if k.lower() not in excluded
         }
         return JSONResponse(status_code=200, content=body, headers=resp_headers)
 
-    for _path in ("/emby/system/info", "/system/info"):
+    for _path in ("/emby/system/info", "/system/info", "/emby/system/info/public", "/system/info/public"):
         app.api_route(
             _path,
             methods=["GET", "HEAD"],
@@ -1109,76 +764,12 @@ def create_app(
                 headers=_resp_headers_from_httpx(resp),
             )
 
-        if managed_playback is not None:
-            await managed_playback.prepare_info(request, data, item_id, body,
-                                               _apply_force_direct_play_to_media_sources)
-            response_headers = _strip_response_validators(_resp_headers_from_httpx(resp))
-            response_headers["cache-control"] = "private, no-store"
-            return JSONResponse(content=data, status_code=200, headers=response_headers)
-
-        mask_non_playback_paths = request.query_params.get(
-            "IsPlayback", ""
-        ).lower() in ("false", "0")
-
-        is_strm = _media_sources_indicate_strm(data)
-        is_pin = _media_sources_match_pin_rules(data, pin_rules)
-        if not is_strm and not is_pin:
-            masked_count = 0
-            if mask_non_playback_paths:
-                masked_count = _mask_media_source_paths(
-                    data, media_source_path_prefixes
-                )
-            resp_headers = _resp_headers_from_httpx(resp)
-            if masked_count:
-                resp_headers = _strip_response_validators(resp_headers)
-            return JSONResponse(
-                content=data,
-                status_code=200,
-                headers=resp_headers,
-            )
-
-        _apply_force_direct_play_to_media_sources(data, item_id)
-
-        strm_sources: Dict[str, str] = {}
-        for ms in data.get("MediaSources", []):
-            if not isinstance(ms, dict):
-                continue
-            ms_path = ms.get("Path", "")
-            ms_path_applied = _apply_pin_rules(ms_path, pin_rules)
-            if ms_path_applied.startswith(("http://", "https://")):
-                strm_sources[ms.get("Id", "")] = ms_path_applied
-        if strm_sources:
-            strm_cache = request.app.state.strm_source_cache
-            strm_lock = request.app.state.strm_source_lock
-            async with strm_lock:
-                strm_cache[item_id] = (
-                    strm_sources,
-                    monotonic() + PLAYBACK_STRM_CACHE_TTL_SECONDS,
-                )
-
-        uid = request.query_params.get("UserId")
-        if uid:
-            user_key = _playback_user_key(request, item_id)
-            user_cache = request.app.state.playback_user_cache
-            async with request.app.state.playback_user_lock:
-                user_cache[user_key] = (
-                    uid,
-                    monotonic() + PLAYBACK_USER_CACHE_TTL_SECONDS,
-                )
-
-        reason = "STRM" if is_strm else "路径替换"
-        logger.info(
-            "PlaybackInfo: %s 已强制 DirectPlay item_id=%s",
-            reason,
-            item_id,
-        )
-        if mask_non_playback_paths:
-            _mask_media_source_paths(data, media_source_path_prefixes)
-        return JSONResponse(
-            content=data,
-            status_code=200,
-            headers=_strip_response_validators(_resp_headers_from_httpx(resp)),
-        )
+        await managed_playback.prepare_info(request, data, item_id, body,
+                                             _apply_force_direct_play_to_media_sources)
+        response_headers = _strip_response_validators(_resp_headers_from_httpx(resp))
+        response_headers["cache-control"] = "private, no-store"
+        response_headers["referrer-policy"] = "no-referrer"
+        return JSONResponse(content=data, status_code=200, headers=response_headers)
 
     for _playback_path in (
         "/items/{item_id}/playbackinfo",
@@ -1327,7 +918,7 @@ def create_app(
 
     def _requests_media_sources(request: Request) -> bool:
         return any(
-            field.strip().lower() == "mediasources"
+            field.strip().lower() in {"mediasources", "path"}
             for key, value in request.query_params.multi_items()
             if key.lower() == "fields"
             for field in value.split(",")
@@ -1586,8 +1177,9 @@ def create_app(
                     },
                 )
 
-            if isinstance(data, dict) and _player_keys:
-                api_key = extract_api_key(request) or ""
+            managed_playback.decorate(data, request=request, item_id=item_id)
+            api_key = managed_playback.client_token(request)
+            if isinstance(data, dict) and _player_keys and api_key:
                 if inject_external_urls(
                     data=data,
                     request=request,
@@ -1602,8 +1194,6 @@ def create_app(
                         item_id,
                     )
 
-            if managed_playback is not None:
-                managed_playback.decorate(data, request=request, item_id=item_id)
             if media_source_path_prefixes:
                 masked_count = _mask_media_source_paths(
                     data, media_source_path_prefixes
@@ -1636,24 +1226,21 @@ def create_app(
     if _player_keys:
 
         @app.get(REDIRECT_PATH, response_model=None)
-        async def redirect_to_external(
-            link: Optional[str] = None,
-        ) -> RedirectResponse:
-            """
-            解码外部播放器链接并 302 跳转
-
-            :param link (str): base64 编码后的原始播放器链接
-
-            :return RedirectResponse: 302 重定向响应
-            """
-            if not link:
-                return RedirectResponse(url="/", status_code=302)
+        async def redirect_to_external(request: Request, link: Optional[str] = None,
+                                       sig: Optional[str] = None) -> Response:
+            # Only server-generated player-scheme links are accepted; the
+            # original arbitrary base64 redirect is not exposed.
+            if not link or len(link) > 32768:
+                return Response(status_code=400)
             try:
                 decoded = decode_redirect_link(link)
-            except Exception:
-                logger.warning("无效的 redirect2external link 参数")
-                return RedirectResponse(url="/", status_code=302)
-            return RedirectResponse(url=decoded, status_code=302)
+                if not valid_external_link(request.app.state.external_link_key,
+                                           link, sig, decoded):
+                    return Response(status_code=400)
+            except (ValueError, TypeError, UnicodeError):
+                return Response(status_code=400)
+            return RedirectResponse(url=decoded, status_code=302, headers={
+                "Cache-Control": "private, no-store", "Referrer-Policy": "no-referrer"})
 
     @app.api_route(
         "/{path:path}",
