@@ -31,8 +31,8 @@ from ...vendor.embyreverseproxy.playback_core import (
 )
 
 from ...vendor.embyreverseproxy.named_media import (
-    named_path, valid_filename, client_family, readable_iri, media_label,
-    catalog_display_path,
+    named_path, valid_filename, readable_iri, media_label,
+    media_display_path, catalog_display_path,
 )
 
 LOG = logging.getLogger("uvicorn.error")
@@ -115,8 +115,9 @@ def source_metadata(source, ref, lookup):
 
 
 def apply_source_metadata(source, ref, name, size, iso):
-    if name:
-        source["Name"] = ("115" if ref[2] == "115" else "夸克") + " | " + name
+    display = media_display_path(ref[2], name)
+    if display:
+        source["Name"] = display
     if size is not None:
         source["Size"] = size
     if iso:
@@ -329,22 +330,21 @@ class ManagedPlayback:
         except (ScopeError, ValueError, TypeError):
             return None
 
-    def readable_path(self, base, item, source, key, ref, name, direct, *, family=""):
+    def readable_path(self, base, item, source, key, ref, name, direct):
         if base and valid_filename(name) and media_extension({}, name):
             # Keep the source visible even in clients that show only basename.
             label = media_label(ref[2], name)
             path = named_path(self.owner._scoped_strm_key, item, source["Id"], key, label)
             if path:
-                return base + (readable_iri(path) if family == "infuse" else path)
+                return base + readable_iri(path)
         return base + direct
 
-    def decorate(self, data, request=None, item_id=None):
+    def decorate(self, data, request=None, item_id=None, *, playable=False):
         # Catalog responses are not playback grants. Keep original references
         # until the presentation rewrite is complete, then expose only
         # same-origin, authenticated Emby routes for verified media sources.
         key = token(request) if request is not None else None
         base = client_origin(request) if key else None
-        family = client_family(request)
         paths = []
 
         def collect(node, root=False):
@@ -371,10 +371,11 @@ class ManagedPlayback:
                                          audio=str(node.get("Type", "")).lower() == "audio")
                         if not url:
                             continue
-                        absolute = self.readable_path(base, item, source, key, ref, filename, url, family=family)
+                        absolute = self.readable_path(base, item, source, key, ref, filename, url)
                         paths.append((source, absolute, url, ref, filename, size, iso))
                         if item_ref and ref == item_ref:
-                            matching.append((catalog_display_path(family, absolute, ref[2], filename), size))
+                            display = absolute if playable else catalog_display_path(absolute, ref[2], filename)
+                            matching.append((display, size))
                     if len(matching) == 1:
                         absolute, size = matching[0]
                         paths.append((node, absolute, None, None, None,
@@ -393,13 +394,20 @@ class ManagedPlayback:
             if ref is not None:
                 apply_source_metadata(node, ref, filename, size, iso)
                 client_source_path(node, absolute, direct)
-                node["Path"] = catalog_display_path(family, absolute, ref[2], filename)
+                if not playable:
+                    # Catalog metadata is presentation-only. PlaybackInfo,
+                    # including IsPlayback=false, retains an actual URL.
+                    display = catalog_display_path(absolute, ref[2], filename)
+                    node["Path"] = display
+                    for field in ("EncoderPath", "ProbePath"):
+                        if field in node:
+                            node[field] = display
             else:
                 node["Path"] = absolute
                 if size is not None and node.get("Type") in {"Movie", "Episode", "Video"}:
                     node["Size"] = size
-        if paths and family == "senplayer":
-            record("PRESENTATION_SENPLAYER_CATALOG")
+        if paths and not playable:
+            record("PRESENTATION_MEDIA_CATALOG")
         return changed or bool(paths)
 
     async def prepare_info(self, request, data, item_id, body, upstream_direct_play):
@@ -421,10 +429,9 @@ class ManagedPlayback:
             return (any(str(v).lower() in {"false", "0"} for v in query_values(request, name))
                     or str(settings.get(name, "")).lower() in {"false", "0"})
         if disabled("isplayback"):
-            self.decorate(data, request=request, item_id=item_id)
+            self.decorate(data, request=request, item_id=item_id, playable=True)
             return
         base = client_origin(request)
-        family = client_family(request)
         prepared = []
         with name_lookup(self.owner.get_data_path(), include_size=True) as lookup:
             for source in data["MediaSources"]:
@@ -452,7 +459,7 @@ class ManagedPlayback:
                 source["DirectStreamUrl"] = url
                 source.pop("RequiredHttpHeaders", None)
                 if base:
-                    absolute = self.readable_path(base, item_id, source, key, ref, filename, url, family=family)
+                    absolute = self.readable_path(base, item_id, source, key, ref, filename, url)
                     client_source_path(source, absolute, url)
                     record("CLIENT_PATH_8097")
         self.prime_sources(request, key, item_id, settings, data["MediaSources"], prepared)

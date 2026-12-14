@@ -46,7 +46,7 @@ def _associated(item_id, filename):
 
 
 def named_path(secret, item_id, sid, token, filename):
-    if not (_identifier(item_id) and _identifier(sid) and _token(token) and valid_filename(filename)):
+    if not (_identifier(item_id) and _identifier(sid) and _token(token) and valid_named_filename(filename)):
         return None
     payload = json.dumps([sid, token], ensure_ascii=True, separators=(",", ":")).encode("ascii")
     try:
@@ -61,7 +61,7 @@ def named_path(secret, item_id, sid, token, filename):
 
 def open_named_path(secret, item_id, ticket, filename):
     if not (_identifier(item_id) and isinstance(ticket, str) and _TICKET.fullmatch(ticket)
-            and valid_filename(filename)):
+            and valid_named_filename(filename)):
         return None
     try:
         raw = base64.b64decode(ticket + "=" * (-len(ticket) % 4), altchars=b"-_", validate=True)
@@ -73,23 +73,6 @@ def open_named_path(secret, item_id, ticket, filename):
     except (InvalidTag, ValueError, TypeError, binascii.Error, UnicodeError):
         pass
     return None
-
-
-def client_family(request):
-    """Use client identification only for presentation, never authorization."""
-    if request is None:
-        return ""
-    values = [request.headers.get("user-agent", "")]
-    fields = {"x-emby-client", "x-mediabrowser-client", "client"}
-    values.extend(v for k, v in request.headers.items() if k.lower() in fields)
-    values.extend(v for k, v in request.query_params.multi_items() if k.lower() in fields)
-    for header in ("authorization", "x-emby-authorization"):
-        for value in request.headers.getlist(header):
-            values.extend(re.findall(r'\bClient\s*=\s*"([^"\r\n]+)"', value, re.I))
-    found = set()
-    for value in values:
-        found.update(re.findall(r"\b(infuse|senplayer)\b", value.lower()))
-    return next(iter(found)) if len(found) == 1 else ""
 
 
 def readable_iri(path):
@@ -106,7 +89,7 @@ def readable_iri(path):
         name = unquote(tail, errors="strict")
     except UnicodeError:
         return path
-    if not valid_filename(name):
+    if not valid_named_filename(name):
         return path
     safe = "-._~!$&'()*+,;=:@[] "
     rendered = "".join(c if (c.isascii() and (c.isalnum() or c in safe))
@@ -115,16 +98,30 @@ def readable_iri(path):
     return prefix + "/" + rendered
 
 
-def media_label(drive, filename):
-    if not valid_filename(filename) or drive not in {"115", "quark"}:
+_DRIVE_NAMES = {"115": "Drive-115", "quark": "Drive-Quark"}
+
+
+def media_display_path(drive, filename):
+    if not valid_filename(filename) or drive not in _DRIVE_NAMES:
         return None
-    label = ("115" if drive == "115" else "\u5938\u514b") + " - " + filename
-    return label if valid_filename(label) else filename
+    return _DRIVE_NAMES[drive] + "/" + filename
 
 
-def catalog_display_path(family, absolute, drive, filename):
-    # SenPlayer's catalog details print the whole Path verbatim. Preserve the
-    # authenticated DirectStreamUrl and real PlaybackInfo Path separately.
-    if family == "senplayer":
-        return media_label(drive, filename) or absolute
-    return absolute
+def media_label(drive, filename):
+    if not media_display_path(drive, filename):
+        return None
+    # A URL basename cannot include a slash. Retain the drive for clients
+    # which display only the final segment, even for a 255-byte filename.
+    return _DRIVE_NAMES[drive] + " - " + filename
+
+
+def valid_named_filename(value):
+    if valid_filename(value):
+        return True
+    return isinstance(value, str) and any(
+        value.startswith(prefix) and valid_filename(value[len(prefix):])
+        for prefix in (drive + " - " for drive in _DRIVE_NAMES.values()))
+
+
+def catalog_display_path(absolute, drive, filename):
+    return media_display_path(drive, filename) or absolute

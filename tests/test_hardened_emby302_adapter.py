@@ -38,7 +38,7 @@ def adapter(monkeypatch):
         raise ScopeError()
     def resolve_path(key, route, path, registry):
         drive, _, file_id, _ = parse_path(route, path)
-        if key != b'test':
+        if key != b'x'*32:
             raise ScopeError()
         return registry[drive], file_id
     def validate_url(url, drive):
@@ -92,7 +92,7 @@ def setup(adapter, sources=None, status=200, location='https://cdn.115.com/test'
         return httpx.Response(status, json=data)
     api = Mock()
     api.handle_request.return_value = types.SimpleNamespace(status_code=resolver_status, headers={'Location': location})
-    owner = types.SimpleNamespace(_scoped_strm_key=b'test', _cloud_drive_registry={'115': types.SimpleNamespace(playback_scope='fixture'),
+    owner = types.SimpleNamespace(_scoped_strm_key=b'x'*32, _cloud_drive_registry={'115': types.SimpleNamespace(playback_scope='fixture'),
                                                                                       'quark': types.SimpleNamespace(playback_scope='quark-fixture')},
                                   _get_component=lambda cls: api, get_data_path=lambda: '/tmp')
     obj = adapter.ManagedPlayback(owner, 'http://emby:8096', 'd', '/strm', 'http://moviepilot:9527',
@@ -497,14 +497,18 @@ def test_infuse_path_uses_connected_origin(adapter, host, scheme):
     async def run():
         await obj.prepare_info(req, data, '123', b'{}', force)
         source = data['MediaSources'][0]
-        assert source['Path'] == scheme+'://'+host+source['DirectStreamUrl']
+        assert source['Path'].startswith(scheme+'://'+host+'/emby/cs-media/123/')
+        assert source['Name'] == 'Drive-115/movie.mkv'
+        assert source['Size'] == 123
         assert source['Protocol'] == 'Http'
         assert source['IsRemote'] is True
         assert 'moviepilot:9527' not in source['Path']
-        assert urlsplit(source['Path']).path == '/emby/videos/123/stream.mkv'
+        assert urlsplit(source['Path']).path.rsplit('/', 1)[-1] == 'Drive-115 - movie.mkv'
+        assert not urlsplit(source['Path']).query
+        assert urlsplit(source['DirectStreamUrl']).path == '/emby/videos/123/stream.mkv'
         # Infuse requests the absolute Path. The signed original was cached
         # before the DTO was rewritten, so no extra Emby round-trip is needed.
-        p = urlsplit(source['Path'])
+        p = urlsplit(source['DirectStreamUrl'])
         media_req = request(p.path, p.query, headers=((b'host', host.encode()),))
         assert (await obj.redirect(media_req, '123', 'stream')).status_code == 302
     asyncio.run(run())
@@ -519,10 +523,11 @@ def test_infuse_catalog_exact_version_paths(adapter):
     req = request(headers=((b'host', b'warp.example:8097'),))
     obj.decorate(data, request=req)
     assert [s['Id'] for s in data['MediaSources']] == ['source1', 'other']
-    for ms in data['MediaSources']:
-        path = urlsplit(ms['Path'])
-        assert path.netloc == 'warp.example:8097'
-        assert parse_qs(path.query)['MediaSourceId'] == [ms['Id']]
+    for ms, drive in zip(data['MediaSources'], ['Drive-115', 'Drive-Quark']):
+        assert ms['Path'] == drive + '/movie.mkv'
+        assert ms['Name'] == ms['Path']
+        assert ms['Size'] == 123
+        assert parse_qs(urlsplit(ms['DirectStreamUrl']).query)['MediaSourceId'] == [ms['Id']]
     assert data['Path'] == data['MediaSources'][1]['Path']
     assert not obj.sources
     assert not calls
@@ -574,7 +579,8 @@ def test_iso_strm_source_preserves_iso_in_playback_info(adapter):
     media = data["MediaSources"][0]
     assert media["Container"] == "iso"
     assert media["VideoType"] == "Iso"
-    assert urlsplit(media["Path"]).path.endswith("/stream.iso")
+    assert urlsplit(media["Path"]).path.endswith("/Drive-115 - movie.iso")
+    assert media["Name"] == "Drive-115/movie.iso"
     assert urlsplit(media["DirectStreamUrl"]).path.endswith("/stream.iso")
 
 
@@ -587,5 +593,7 @@ def test_iso_catalog_preserves_extension(adapter):
     media = data["MediaSources"][0]
     assert media["Container"] == "iso"
     assert media["VideoType"] == "Iso"
-    assert urlsplit(media["Path"]).path.endswith("/stream.iso")
+    assert media["Path"] == "Drive-115/movie.iso"
+    assert media["Name"] == media["Path"]
+    assert urlsplit(media["DirectStreamUrl"]).path.endswith("/stream.iso")
     assert data["Path"] == media["Path"]

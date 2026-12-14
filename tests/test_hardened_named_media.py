@@ -5,7 +5,6 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 import httpx
-from starlette.requests import Request
 
 source = Path(__file__).resolve().parents[1] / "plugins.v2/cloudsubscribe/vendor/embyreverseproxy/named_media.py"
 spec = importlib.util.spec_from_file_location("named_media_under_test", source)
@@ -38,7 +37,7 @@ class NamedMediaTest(unittest.TestCase):
         for name in ('', '.', '..', '/tmp/file', 'a\\b', 'a\nb', 'a\0b', 'x'*256):
             self.assertIsNone(named_path(KEY, '123', 'source1', TOKEN, name))
 
-    def test_readable_infuse_names(self):
+    def test_readable_names(self):
         for name in ('115 - 盗梦空间 [4K].iso', '夸克 - 电影.mkv',
                      'film #1? 100%.mkv', '片名%20.iso', 'a"<b>.mp4'):
             with self.subTest(name=name):
@@ -56,26 +55,22 @@ class NamedMediaTest(unittest.TestCase):
         self.assertEqual(module.readable_iri('/emby/videos/123/stream.iso?api_key=fixture'),
                          '/emby/videos/123/stream.iso?api_key=fixture')
 
-    def test_client_family_and_catalog_display(self):
-        for headers, query, expected in [
-            ([(b'user-agent', b'Infuse/8.5.7')], b'', 'infuse'),
-            ([(b'user-agent', b'SenPlayer/2')], b'', 'senplayer'),
-            ([(b'x-emby-authorization', b'MediaBrowser Client="SenPlayer", Token="fixture"')], b'', 'senplayer'),
-            ([(b'x-emby-client', b'SenPlayer')], b'', 'senplayer'),
-            ([], b'X-Emby-Client=SenPlayer', 'senplayer'),
-            ([(b'user-agent', b'CFNetwork/1')], b'', ''),
-            ([(b'user-agent', b'Infuse/8'), (b'x-emby-client', b'SenPlayer')], b'', ''),
-        ]:
-            req = Request({'type': 'http', 'method': 'GET', 'path': '/emby/items/123',
-                           'headers': headers, 'query_string': query})
-            self.assertEqual(module.client_family(req), expected)
-        self.assertEqual(module.client_family(None), '')
-        name = '盗梦空间 [4K].iso'
-        absolute = 'http://fixture/emby/cs-media/123/ticket/' + name
-        self.assertEqual(module.catalog_display_path('senplayer', absolute, '115', name), '115 - ' + name)
-        self.assertEqual(module.catalog_display_path('senplayer', absolute, 'quark', name), '夸克 - ' + name)
-        self.assertEqual(module.catalog_display_path('infuse', absolute, '115', name), absolute)
-        self.assertEqual(module.catalog_display_path('', absolute, '115', name), absolute)
+    def test_uniform_catalog_display(self):
+        for drive, label in [('115', 'Drive-115'), ('quark', 'Drive-Quark')]:
+            for name in ('盗梦空间 [4K].iso', 'film #1? 100%.mkv', 'x'*251+'.iso'):
+                self.assertEqual(module.media_display_path(drive, name), label + '/' + name)
+                self.assertEqual(module.catalog_display_path('http://fixture', drive, name), label + '/' + name)
+                leaf = module.media_label(drive, name)
+                self.assertEqual(leaf, label + ' - ' + name)
+                path = module.readable_iri(named_path(KEY, '123', 'source1', TOKEN, leaf))
+                item, ticket, encoded = urlsplit(path).path.split('/')[-3:]
+                self.assertEqual(unquote(encoded), leaf)
+                self.assertEqual(open_named_path(KEY, item, ticket, leaf), ('source1', TOKEN))
+                self.assertEqual(httpx.URL(path).path.rsplit('/', 1)[-1], leaf)
+        self.assertIsNone(module.media_display_path('115', '../movie.iso'))
+        self.assertIsNone(module.media_display_path('other', 'movie.iso'))
+        self.assertEqual(module.catalog_display_path('http://fixture', '115', None), 'http://fixture')
+        self.assertIsNone(named_path(KEY, '123', 'source1', TOKEN, 'Drive-115 - ' + 'x'*256))
 
     def test_version_binding(self):
         p1 = named_path(KEY, '123', 'source1', TOKEN, 'file.mkv')
