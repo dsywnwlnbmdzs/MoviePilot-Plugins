@@ -1026,7 +1026,8 @@ class CloudSubscribe(_PluginBase):
             complete = bool(results) and all(value.get("complete") is True or value.get("status") == "not_connected"
                                             for value in results.values())
             from .core.services.inbox import refresh_scanned_emby
-            refreshed = refresh_scanned_emby(self, any(value.get("created", 0) for value in results.values()))
+            refreshed = refresh_scanned_emby(self, any(value.get("created", 0) or value.get("updated", 0)
+                                                        for value in results.values()))
             return {"status": "complete" if complete and any(value.get("complete") for value in results.values())
                     else "partial", "drives": results, "emby_refresh": refreshed}
         except Exception as error:
