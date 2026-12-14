@@ -1,5 +1,6 @@
 """STRM 播放代理：短链跳转，以及需要认证请求头的网盘流式中转。"""
 
+import hmac
 import json
 import re
 import socket
@@ -23,7 +24,10 @@ from starlette import status
 
 from .. import CloudDriveCapability, CloudFile, OwnerDelegator
 from ...utils.strm import StrmGenerator
-from ...utils.account_strm import enabled as scoped_enabled, resolve_path, ScopeError
+from ...utils.account_strm import enabled as scoped_enabled, resolve_path, ScopeError, binding
+from ...drive.p115.native_open import NativeOpenPlayback, NativeOpenError, cookie_account
+
+_NATIVE_OPEN_PLAYBACK = NativeOpenPlayback()
 
 
 _RELAY_CHUNK_SIZE = 4 * 1024 * 1024
@@ -821,23 +825,50 @@ class StrmProxyApi(OwnerDelegator):
             drive_key = str(getattr(self, "_cloud_drive_key", "") or
                             (getattr(self, "_applied_config", None) or {}).get("cloud_drive", ""))
             provider = getattr(self, "_cloud_drive", None)
-        # A newly registered provider/client must never reuse a previous account's tail cache.
-        cache_scope = getattr(provider, "playback_scope", None)
-        file_key = (f"{drive_key}:{cache_scope}" if cache_scope else drive_key,
-                    str(getattr(file_item, "id", "") or ""))
-        cached = _tail_cache().hit(file_key, str(method).upper(), request_headers)
-        if cached is not None:
-            return cached
+        # OpenAPI is deliberately scoped to the authenticated 115 account only.
+        config = getattr(self, "_applied_config", None) or {}
+        use_native = drive_key == "115" and config.get("p115_playback_mode") == "mp_openapi"
         scoped_115 = scoped_enabled() and drive_key == "115"
+        if use_native and (not scoped_115 or not hardened_downloads()):
+            return error_result("MP OpenAPI 播放需要强化版签名 STRM 与下载域名保护",
+                                status.HTTP_503_SERVICE_UNAVAILABLE)
+        storage_id = str(config.get("p115_mp_storage_id") or "")
+        # A newly registered provider/client must never reuse a previous account's tail cache.
+        # Native OpenAPI intentionally bypasses Cookie relay tail data (also on HEAD).
+        cache_scope = getattr(provider, "playback_scope", None)
+        file_key = None if use_native else (f"{drive_key}:{cache_scope}" if cache_scope else drive_key,
+                    str(getattr(file_item, "id", "") or ""))
+        if file_key is not None:
+            cached = _tail_cache().hit(file_key, str(method).upper(), request_headers)
+            if cached is not None:
+                return cached
         consumer_ua, download_ua = _p115_playback_user_agent(request_headers)
 
-        def resolve_link():
+        def resolve_link(*, refresh=False):
+            if use_native:
+                account = cookie_account(downloader.manager.cookies)
+                if not hmac.compare_digest(binding(self._scoped_strm_key, "115", account),
+                                           str(provider.playback_binding or "")):
+                    raise NativeOpenError("115 已签名播放账号与当前 Cookie 不匹配")
+                result = _NATIVE_OPEN_PLAYBACK.resolve(
+                    storage_id, account, file_item.playback_values.get("pickcode"), download_ua,
+                    allow_cache=bool(consumer_ua) and not force_relay and not refresh,
+                )
+                latest = getattr(self, "_applied_config", None) or {}
+                if (latest.get("p115_playback_mode") != "mp_openapi"
+                        or str(latest.get("p115_mp_storage_id") or "") != storage_id
+                        or self._cloud_drive_registry.get("115") is not provider):
+                    raise NativeOpenError("115 播放账号配置已变更，请重新播放")
+                return result
             if scoped_115:
                 return downloader.resolve_download_link(file_item, user_agent=download_ua)
             return downloader.resolve_download_link(file_item)
 
         try:
             url, download_headers = resolve_link()
+        except NativeOpenError as error:
+            logger.warning("115 OpenAPI 播放解析失败（无凭据输出）")
+            return error_result(str(error), status.HTTP_502_BAD_GATEWAY)
         except Exception as error:
             logger.warning(f"STRM 播放代理解析直链失败：{type(error).__name__}")
             return error_result("解析直链失败", status.HTTP_502_BAD_GATEWAY)
@@ -854,15 +885,17 @@ class StrmProxyApi(OwnerDelegator):
         except ValueError:
             return error_result("115 播放授权所需请求头不完整", status.HTTP_502_BAD_GATEWAY)
         if needs_relay or (scoped_enabled() and force_relay):
+            if use_native:
+                logger.info("115 MP OpenAPI 播放：安全中转")
             def resolver():
-                refreshed_url, refreshed_headers = resolve_link()
+                refreshed_url, refreshed_headers = resolve_link(refresh=True)
                 validate_if_enabled(str(refreshed_url or ""), drive_key)
                 if scoped_115:
                     _p115_needs_relay(str(refreshed_url or ""), refreshed_headers, consumer_ua)
                 return refreshed_url, refreshed_headers
             return self._relay_result(url, download_headers, method, request_headers,
                                       resolver, file_key)
-        logger.info("STRM 播放代理返回跳转")
+        logger.info("115 MP OpenAPI 播放：302 直连" if use_native else "STRM 播放代理返回跳转")
         return self._redirect_result(url, file_item.name, method)
 
     def _relay_result(self, url: str, download_headers: Mapping[str, str], method: str,
