@@ -94,9 +94,11 @@ def playback_user(req, body=b""):
             if isinstance(obj, dict):
                 values.extend(str(v) for k, v in obj.items() if k.lower() == "userid" and v)
         except (ValueError, UnicodeError):
-            return ""
+            return None
     unique = set(values)
-    return next(iter(unique)) if len(unique) == 1 and _ID.fullmatch(next(iter(unique))) else ""
+    if not unique:
+        return ""
+    return next(iter(unique)) if len(unique) == 1 and _ID.fullmatch(next(iter(unique))) else None
 
 
 def static_source(source):
@@ -285,8 +287,10 @@ class Gateway:
         if not _ID.fullmatch(user):
             return False
         result = await self.get_json(client, f"/Users/{user}", req, auth_query)
-        return (isinstance(result, dict) and str(result.get("Id") or "") == user
-                and not (result.get("Policy") or {}).get("IsDisabled"))
+        if not isinstance(result, dict) or str(result.get("Id") or "") != user:
+            return False
+        policy = result.get("Policy") or {}
+        return isinstance(policy, dict) and not policy.get("IsDisabled")
 
     def grant(self, key, user, value):
         self.grants[key] = (time.monotonic() + _GRANT_TTL, user, value)
@@ -296,8 +300,9 @@ class Gateway:
 
     async def optimize_info(self, client, req, response, item, body):
         fingerprint, auth_query = token_and_query(req)
-        user = playback_user(req, body) or self.remembered_user(fingerprint)
-        if not fingerprint or not _ID.fullmatch(user) or not isinstance(response, dict):
+        hint = playback_user(req, body)
+        user = hint or self.remembered_user(fingerprint)
+        if hint is None or not fingerprint or not _ID.fullmatch(user) or not isinstance(response, dict):
             fast_log("INFO_SKIP_IDENTITY")
             return False
         if not await self.validate_user(client, req, auth_query, user):
@@ -360,7 +365,7 @@ class Gateway:
             grant = None
         hinted_user = playback_user(req)
         user = grant[1] if grant else (hinted_user or self.remembered_user(fingerprint))
-        if not _ID.fullmatch(user) or (hinted_user and hinted_user != user):
+        if hinted_user is None or not _ID.fullmatch(user) or (hinted_user and hinted_user != user):
             fast_log("FALLBACK_USER")
             return None
         if not await self.validate_user(client, req, auth_query, user):
@@ -373,7 +378,10 @@ class Gateway:
         if not isinstance(info, dict):
             fast_log("FALLBACK_PLAYBACK_INFO")
             return None
-        sources = [s for s in info.get("MediaSources") or [] if isinstance(s, dict)]
+        sources = info.get("MediaSources")
+        if not isinstance(sources, list) or any(not isinstance(s, dict) for s in sources):
+            fast_log("FALLBACK_PLAYBACK_INFO")
+            return None
         if not sid:
             # Only choose implicitly if there is exactly one source in Emby's
             # authorized response, not just one source that happens to be playable.
@@ -434,7 +442,8 @@ class Gateway:
                 return None
             fast_log("DIRECT_302")
             return Response(status_code=302, headers={"Location": location, "Cache-Control": "private, no-store", "Referrer-Policy": "no-referrer"})
-        fast_log("RELAY_AUTH_HEADER" if header_auth else "RELAY_PROVIDER")
+        fast_log(("RELAY_AUTH_HEADER" if header_auth else "RELAY_PROVIDER")
+                 if upstream.status_code in (200, 206) else "FAST_UPSTREAM_ERROR")
         allowed = {b"content-type", b"content-length", b"content-range", b"accept-ranges", b"etag", b"last-modified", b"content-encoding"}
         await client.aclose()
         return self.stream_response(local_client, upstream, req.method, allowed)
