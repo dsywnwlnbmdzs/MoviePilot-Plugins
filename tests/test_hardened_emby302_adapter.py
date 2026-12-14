@@ -249,3 +249,123 @@ def test_expired_cache_not_reused(adapter, monkeypatch):
         assert (await obj.redirect(request(), '123', 'stream')).status_code == 302
     asyncio.run(run())
     assert len(calls) == 2
+
+
+def prime(obj, data, req=None, body=b'{}'):
+    def force(data, item):
+        for source in data['MediaSources']:
+            source['DirectStreamUrl'] = f'/videos/{item}/stream?Static=true&MediaSourceId={source["Id"]}'
+    return obj.prepare_info(req or request(query='api_key=test-token'), data, '123', body, force)
+
+
+def test_source_cache_skips_duplicate_playbackinfo(adapter, caplog):
+    obj, api, calls, data = setup(adapter)
+    async def run():
+        await prime(obj, data)
+        assert (await obj.redirect(request(), '123', 'stream')).status_code == 302
+    asyncio.run(run())
+    assert not calls
+    api.handle_request.assert_called_once()
+    assert 'EMBY302=SOURCE_CACHE_HIT' in caplog.text
+
+
+def test_source_cache_exact_version_cross_user_agent(adapter):
+    obj, api, calls, data = setup(adapter)
+    async def run():
+        await prime(obj, data)
+        req = request()
+        req.scope['headers'] = [(b'user-agent', b'other-player')]
+        assert (await obj.redirect(req, '123', 'stream')).status_code == 302
+    asyncio.run(run())
+    assert not calls
+    assert api.handle_request.call_args.args[2] == {'User-Agent': 'other-player'}
+
+
+def test_source_cache_no_token_or_other_token(adapter):
+    obj, api, calls, data = setup(adapter)
+    async def run():
+        await prime(obj, data)
+        req = request()
+        assert obj.cached_source(obj.cache_key(req, 'another-token', '123', 'source1')) is None
+        assert await obj.redirect(request(query='Static=true'), '123', 'stream') is None
+    asyncio.run(run())
+    assert not calls
+    api.handle_request.assert_not_called()
+
+
+def test_source_cache_expiry_caps_url_lifetime(adapter, monkeypatch):
+    obj, api, calls, data = setup(adapter)
+    now = [1000.]
+    monkeypatch.setattr(adapter, 'monotonic', lambda: now[0])
+    async def run():
+        await prime(obj, data)
+        now[0] += 290
+        assert (await obj.redirect(request(), '123', 'stream')).status_code == 302
+        assert not calls
+        now[0] += 11
+        assert (await obj.redirect(request(), '123', 'stream')).status_code == 302
+    asyncio.run(run())
+    assert len(calls) == 1
+    assert api.handle_request.call_count == 2
+
+
+def test_source_cache_reuses_after_url_expires(adapter, monkeypatch):
+    obj, api, calls, data = setup(adapter)
+    now = [1000.]
+    monkeypatch.setattr(adapter, 'monotonic', lambda: now[0])
+    async def run():
+        await prime(obj, data)
+        assert (await obj.redirect(request(), '123', 'stream')).status_code == 302
+        now[0] += 91
+        assert (await obj.redirect(request(), '123', 'stream')).status_code == 302
+    asyncio.run(run())
+    assert not calls
+    assert api.handle_request.call_count == 2
+
+
+def test_source_cache_drops_old_account(adapter):
+    obj, api, calls, data = setup(adapter)
+    async def run():
+        await prime(obj, data)
+        obj.owner._cloud_drive_registry['115'] = types.SimpleNamespace(playback_scope='new')
+        assert (await obj.redirect(request(), '123', 'stream')).status_code == 302
+    asyncio.run(run())
+    assert len(calls) == 1
+
+
+def test_source_cache_targeted_response_never_primes_default(adapter):
+    obj, api, calls, data = setup(adapter)
+    async def run():
+        await prime(obj, data, request())
+        req = request(query='api_key=test-token')
+        assert obj.cached_source(obj.cache_key(req, 'test-token', '123', '')) is None
+        assert (await obj.redirect(req, '123', 'stream')).status_code == 302
+    asyncio.run(run())
+    assert len(calls) == 1
+
+
+def test_source_cache_non_playback_is_not_authorization(adapter):
+    obj, api, calls, data = setup(adapter)
+    async def run():
+        await prime(obj, data, body=b'{"IsPlayback":false}')
+        assert not obj.sources
+        assert (await obj.redirect(request(), '123', 'stream')).status_code == 302
+    asyncio.run(run())
+    assert len(calls) == 1
+
+
+def test_new_playbackinfo_invalidates_removed_source(adapter):
+    obj, api, calls, data = setup(adapter)
+    async def run():
+        await prime(obj, data)
+        assert (await obj.redirect(request(), '123', 'stream')).status_code == 302
+        await prime(obj, {'MediaSources': []})
+        assert not obj.sources
+        assert not obj.cache
+    asyncio.run(run())
+
+
+def test_source_cache_duplicate_source_id_not_cached(adapter):
+    obj, api, calls, data = setup(adapter, [source(), source()])
+    asyncio.run(prime(obj, data))
+    assert not obj.sources
