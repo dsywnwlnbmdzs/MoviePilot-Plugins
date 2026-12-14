@@ -72,6 +72,18 @@ def eligible(source, item_id):
                 "IsInfiniteStream", "RequiresOpening", "RequiresClosing", "OpenToken", "LiveStreamId")))
 
 
+def selected_source(sources, sid):
+    # Respect the requested Emby version. Without an ID, preserve the first
+    # source in Emby's response; never search for a more convenient STRM.
+    if not sid:
+        first = sources[0] if sources else None
+        sid = first.get("Id") if isinstance(first, dict) else None
+        if not isinstance(sid, str) or not _ID.fullmatch(sid):
+            return None
+    matches = [s for s in sources if isinstance(s, dict) and s.get("Id") == sid]
+    return matches[0] if len(matches) == 1 else None
+
+
 def response_ok(data):
     return isinstance(data, dict) and data.get("ErrorCode") in (None, "", 0, "0") and isinstance(data.get("MediaSources"), list)
 
@@ -136,13 +148,16 @@ class ManagedPlayback:
                 entries[sid] = (expires, path, ref, self.provider_stamp(ref))
             except (ScopeError, ValueError, TypeError):
                 continue
-        # Preserve Emby's ordered default selection; don't infer it from a
-        # response that was restricted to a particular MediaSourceId.
-        if not selected and prepared and prepared[0][0] in entries:
-            entries[""] = entries[prepared[0][0]]
+        # A filtered prepared list cannot determine Emby's default. Only the
+        # original first source can prime the unspecified-version cache.
+        default = selected_source(sources, "") if not selected else None
+        if default is not None and default["Id"] in entries:
+            entries[""] = entries[default["Id"]]
         prefix = self.cache_key(request, key, item_id, "")
         def affected(k):
-            return k[:2] == prefix[:2] and (k[2] == selected if selected else bool(k[2]) or k[3] == prefix[3])
+            # A targeted response cannot establish default ordering. Drop
+            # default aliases, but retain unrelated explicit source IDs.
+            return k[:2] == prefix[:2] and (not selected or k[2] in ("", selected))
         for k in list(self.sources):
             if affected(k):
                 self.sources.pop(k, None)
@@ -401,22 +416,13 @@ class ManagedPlayback:
             LOG.warning("EMBY302_TIMING=PLAYBACKINFO_MS:%d", (monotonic()-started)*1000)
             if not response_ok(data):
                 return event("EMBY_AUTH_OR_PLAYBACKINFO_FAILED", 403)
-            sources = data["MediaSources"]
-            if sid:
-                matches = [s for s in sources if isinstance(s, dict) and s.get("Id") == sid]
-                if len(matches) != 1:
-                    return fallback("SOURCE_NOT_UNIQUE")
-            else:
-                matches = sources
-            # DDSRem uses the first playable source in Emby order when no source
-            # was specified. Keep signed account validation for every candidate.
-            ref = None
-            for source in matches:
-                if eligible(source, item_id):
-                    ref = self.reference(source)
-                    if ref:
-                        break
+            source = selected_source(data["MediaSources"], sid)
+            if source is None:
+                return fallback("SOURCE_NOT_UNIQUE")
+            ref = self.reference(source) if eligible(source, item_id) else None
             if not ref:
+                # Let native Emby handle its selected source. The adapter must
+                # not substitute a different disk or version to obtain a 302.
                 return fallback("NO_SIGNED_SOURCE")
         try:
             stamp = self.provider_stamp(ref)
