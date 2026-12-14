@@ -534,3 +534,24 @@ def test_catalog_path_requires_authentication(adapter):
 def test_invalid_host_never_generates_absolute_path(adapter):
     req = request(headers=((b'host', b'evil.example@other.example'),))
     assert adapter.client_origin(req) is None
+
+
+@pytest.mark.parametrize('query,cacheable', [
+    ('c=0', True), ('c=', True), ('', True), ('c=1', False),
+    ('c=2', False), ('c=0&c=1', False), ('c=unknown', False),
+])
+def test_115_concurrency_limited_urls_never_enter_gateway_cache(adapter, query, cacheable):
+    obj, _, _, _ = setup(adapter)
+    key = obj.cache_key(request(), 'test-token', '123', 'source1')
+    ref = obj.reference(source())
+    stamp = obj.provider_stamp(ref)
+    obj.remember_url(key, 'https://cdn.115.com/test?' + query, ref, stamp)
+    assert (key in obj.cache) is cacheable
+
+
+def test_quark_unrelated_c_parameter_keeps_redirect_cache(adapter):
+    obj, _, _, _ = setup(adapter, [quark_source()])
+    key = obj.cache_key(request(), 'test-token', '123', 'other')
+    ref = obj.reference(quark_source())
+    obj.remember_url(key, 'https://drive.quark.cn/test?c=1', ref, obj.provider_stamp(ref))
+    assert key in obj.cache
