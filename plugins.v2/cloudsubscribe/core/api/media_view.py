@@ -107,7 +107,7 @@ def save_names(directory, names):
             name, size = _observation(observation)
             if isinstance(value, str) and safe_name(name):
                 rows.append((_digest(value), name, size))
-        db.executemany("INSERT INTO names(ref,name,size_bytes) VALUES (?,?,?) ON CONFLICT(ref) DO UPDATE SET name=excluded.name,size_bytes=excluded.size_bytes", rows)
+        db.executemany("INSERT INTO names(ref,name,size_bytes) VALUES (?,?,?) ON CONFLICT(ref) DO UPDATE SET name=excluded.name,size_bytes=COALESCE(excluded.size_bytes,names.size_bytes)", rows)
 
 
 @contextmanager
@@ -132,14 +132,16 @@ def name_lookup(directory, *, include_size=False):
                     row = db.execute(query, (_digest(value),)).fetchone()
                     # Old media names/sizes are indexed by the original
                     # reference. Reuse them for a validated ISO alias.
-                    if not row and value.endswith(".iso"):
+                    if (not row or media_size(row[1]) is None) and value.endswith(".iso"):
                         p = urlsplit(value)
                         try:
                             parse_path(p.path.split("/")[1], p.path)
                         except (ValueError, IndexError):
                             pass
                         else:
-                            row = db.execute(query, (_digest(value[:-4]),)).fetchone()
+                            previous = db.execute(query, (_digest(value[:-4]),)).fetchone()
+                            if previous:
+                                row = (row[0], previous[1]) if row else previous
                     if row and safe_name(row[0]):
                         name = (row[0], media_size(row[1])) if include_size else row[0]
                 except sqlite3.Error:

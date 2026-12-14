@@ -5,7 +5,7 @@ import logging
 from secrets import token_bytes
 from re import IGNORECASE, compile as re_compile, search as re_search, sub as re_sub
 from typing import Any, Dict, List, Optional, Tuple, Union
-from urllib.parse import parse_qs, quote, unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlencode, urlparse
 
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import (
@@ -49,7 +49,8 @@ from .external_players import (
     inject_external_urls,
 )
 
-from .playback_core import try_media_response, valid_external_link, client_origin
+from .playback_core import try_media_response, valid_external_link, client_origin, event
+from .named_media import open_named_path
 
 HOP_BY_HOP_HEADERS = frozenset(
     {
@@ -512,6 +513,31 @@ def create_app(
         app.api_route(route, methods=["GET", "HEAD"], response_model=None)(
             _handle_media
         )
+
+    @app.api_route("/emby/cs-media/{item_id}/{ticket}/{filename}", methods=["GET", "HEAD"],
+                   response_model=None)
+    async def _named_media(request: Request, item_id: str, ticket: str, filename: str):
+        # This queryless Path is readable by players and carries an encrypted,
+        # item/version-bound copy of the user's existing Emby authorization.
+        # It is a private bearer URL, not a new authorization or relay path.
+        opened = open_named_path(managed_playback.owner._scoped_strm_key, item_id, ticket, filename)
+        if opened is None:
+            return event("NAMED_PATH_INVALID", 404)
+        sid, key = opened
+        pairs = request.query_params.multi_items()
+        supplied = [v for k, v in pairs if k.lower() == "mediasourceid"]
+        if len(supplied) > 1 or (supplied and supplied[0] != sid):
+            return event("NAMED_SOURCE_MISMATCH", 400)
+        pairs = [(k, v) for k, v in pairs if k.lower() not in {"mediasourceid", "static"}]
+        pairs += [("MediaSourceId", sid), ("Static", "true"), ("api_key", key)]
+        scope = dict(request.scope, query_string=urlencode(pairs).encode("ascii"))
+        authorized = Request(scope, receive=request.receive)
+        if managed_playback.client_token(authorized) != key:
+            return event("NAMED_AUTH_MISMATCH", 403)
+        response = await try_media_response(
+            authorized, item_id, filename, managed_playback,
+            cdn_client=request.app.state.http_client_cdn)
+        return response if response is not None else event("NAMED_SOURCE_UNAVAILABLE", 404)
 
     async def _ws_proxy(ws_client: WebSocket) -> None:
         """

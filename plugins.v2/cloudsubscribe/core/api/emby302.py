@@ -26,9 +26,11 @@ from ...utils.scoped_scan import safe_name
 from .media_view import name_lookup, rewrite_metadata, media_size
 from .strm_proxy import StrmProxyApi
 from ...vendor.embyreverseproxy.playback_core import (
-    client_origin, stream_url, device_digest, try_media_response,
+    client_origin, stream_url, media_extension, device_digest, try_media_response,
     event, record,
 )
+
+from ...vendor.embyreverseproxy.named_media import named_path, valid_filename
 
 LOG = logging.getLogger("uvicorn.error")
 _ID = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
@@ -59,14 +61,14 @@ def token(request):
     return value if value and len(value) <= 2048 and all(33 <= ord(c) <= 126 for c in value) else None
 
 
-def client_source_path(source, absolute):
+def client_source_path(source, absolute, direct=None):
     # Clients such as Infuse can use Path directly instead of DirectStreamUrl.
     source["Path"] = absolute
     source["Protocol"] = "Http"
     source["IsRemote"] = True
     source.pop("RequiredHttpHeaders", None)
-    public = urlsplit(absolute)
-    source["DirectStreamUrl"] = public.path + "?" + public.query
+    public = urlsplit(direct or absolute)
+    source["DirectStreamUrl"] = public.path + (("?" + public.query) if public.query else "")
     for field in ("EncoderPath", "ProbePath"):
         if field in source:
             source[field] = absolute
@@ -84,6 +86,38 @@ def iso_source(source, ref, filename=None):
 def mark_iso(source):
     source["Container"] = "iso"
     source["VideoType"] = "Iso"
+
+
+def source_metadata(source, ref, lookup):
+    observed = lookup(ref[0])
+    name, size = observed if isinstance(observed, tuple) and len(observed) == 2 else (None, None)
+    iso = iso_source(source, ref, name)
+    if not valid_filename(name) or (iso and not name.lower().endswith(".iso")):
+        path = source.get("Path")
+        local = Path(path).name[:-5] if isinstance(path, str) and path.startswith("/") and path.lower().endswith(".strm") else None
+        name = local if valid_filename(local) else None
+        if not name:
+            candidate = source.get("Name")
+            leaf = ref[1].rsplit("/", 1)[-1]
+            if (valid_filename(candidate) and candidate not in {leaf, leaf.removesuffix(".iso")}
+                    and media_extension({}, candidate)):
+                name = candidate
+    if name:
+        ext = "iso" if iso else media_extension(source, name)
+        if ext and not name.lower().endswith("." + ext):
+            name += "." + ext
+        if not valid_filename(name):
+            name = None
+    return name, media_size(size), iso
+
+
+def apply_source_metadata(source, ref, name, size, iso):
+    if name:
+        source["Name"] = ("115" if ref[2] == "115" else "夸克") + " | " + name
+    if size is not None:
+        source["Size"] = size
+    if iso:
+        mark_iso(source)
 
 
 def sensitive_headers(request):
@@ -292,6 +326,17 @@ class ManagedPlayback:
         except (ScopeError, ValueError, TypeError):
             return None
 
+    def readable_path(self, base, item, source, key, ref, name, direct):
+        if base and valid_filename(name) and media_extension({}, name):
+            # Keep the source visible even in clients that show only basename.
+            label = ("115" if ref[2] == "115" else "夸克") + " - " + name
+            if not valid_filename(label):
+                label = name
+            path = named_path(self.owner._scoped_strm_key, item, source["Id"], key, label)
+            if path:
+                return base + path
+        return base + direct
+
     def decorate(self, data, request=None, item_id=None):
         # Catalog responses are not playback grants. Keep original references
         # until the presentation rewrite is complete, then expose only
@@ -316,23 +361,22 @@ class ManagedPlayback:
                         ref = self.reference(source)
                         if not ref:
                             continue
-                        observed = lookup(ref[0])
-                        filename = observed[0] if isinstance(observed, tuple) else None
-                        if iso_source(source, ref, filename):
+                        filename, size, iso = source_metadata(source, ref, lookup)
+                        if iso:
                             mark_iso(source)
-                            filename = "media.iso"
-                        else:
-                            filename = None
-                        url = stream_url(item, source, key, prefix="/emby", filename=filename,
+                        url = stream_url(item, source, key, prefix="/emby",
+                                         filename=filename or ("media.iso" if iso else None),
                                          audio=str(node.get("Type", "")).lower() == "audio")
                         if not url:
                             continue
-                        absolute = base + url
-                        paths.append((source, absolute, True))
+                        absolute = self.readable_path(base, item, source, key, ref, filename, url)
+                        paths.append((source, absolute, url, ref, filename, size, iso))
                         if item_ref and ref == item_ref:
-                            matching.append(absolute)
+                            matching.append((absolute, size))
                     if len(matching) == 1:
-                        paths.append((node, matching[0], False))
+                        absolute, size = matching[0]
+                        paths.append((node, absolute, None, None, None,
+                                      size if len(sources) == 1 else None, False))
                 for field, child in node.items():
                     if field != "MediaSources" and isinstance(child, (dict, list)):
                         collect(child)
@@ -343,11 +387,14 @@ class ManagedPlayback:
             changed = rewrite_metadata(data, origin=self.origin, route=self.route,
                 read_local=lambda path: self.read_strm(self.root, path), lookup=lookup,
                 preserve_direct_play=True)
-        for node, absolute, is_source in paths:
-            if is_source:
-                client_source_path(node, absolute)
+        for node, absolute, direct, ref, filename, size, iso in paths:
+            if ref is not None:
+                apply_source_metadata(node, ref, filename, size, iso)
+                client_source_path(node, absolute, direct)
             else:
                 node["Path"] = absolute
+                if size is not None and node.get("Type") in {"Movie", "Episode", "Video"}:
+                    node["Size"] = size
         return changed or bool(paths)
 
     async def prepare_info(self, request, data, item_id, body, upstream_direct_play):
@@ -378,18 +425,9 @@ class ManagedPlayback:
                 ref = self.reference(source)
                 if not ref:
                     continue
-                observed = lookup(ref[0])
-                filename = None
-                if isinstance(observed, tuple) and len(observed) == 2:
-                    name, size = observed
-                    if safe_name(name):
-                        filename = name
-                        source["Name"] = ("115" if ref[2] == "115" else "夸克") + " | " + name
-                    if media_size(size):
-                        source["Size"] = size
-                if iso_source(source, ref, filename):
-                    mark_iso(source)
-                    filename = "media.iso"
+                filename, size, iso = source_metadata(source, ref, lookup)
+                apply_source_metadata(source, ref, filename, size, iso)
+                if iso:
                     record("ISO_SOURCE_READY")
                 # Match DDSRem: a verified, finite signed STRM can be offered
                 # as direct play even if Emby's generic probe flags are false.
@@ -400,7 +438,7 @@ class ManagedPlayback:
                 # logic, scoped to this verified source instead of every source.
                 upstream_direct_play({"MediaSources": [source]}, item_id)
                 url = stream_url(item_id, source, key, prefix="/emby",
-                                 session=data.get("PlaySessionId"), filename=filename)
+                                 session=data.get("PlaySessionId"), filename=filename or ("media.iso" if iso else None))
                 if not url:
                     continue
                 # Cache the unmodified signed reference, not the client URL.
@@ -408,7 +446,8 @@ class ManagedPlayback:
                 source["DirectStreamUrl"] = url
                 source.pop("RequiredHttpHeaders", None)
                 if base:
-                    client_source_path(source, base + url)
+                    absolute = self.readable_path(base, item_id, source, key, ref, filename, url)
+                    client_source_path(source, absolute, url)
                     record("CLIENT_PATH_8097")
         self.prime_sources(request, key, item_id, settings, data["MediaSources"], prepared)
         record("INFO_DIRECT_READY" if prepared else "INFO_NO_SIGNED_SOURCE")
