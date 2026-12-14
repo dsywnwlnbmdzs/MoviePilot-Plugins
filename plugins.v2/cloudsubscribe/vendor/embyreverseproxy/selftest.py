@@ -162,8 +162,7 @@ async def run():
                         launch = await transport.handle_async_request(httpx.Request("GET", entry["Url"]))
                         try:
                             assert launch.status_code == 302
-                            assert launch.headers["location"] == quote(decoded, safe=":/%#?=@[]!                    launch = await client.get(entry["Url"])
-                    assert launch.status_code == 302'()*+,;")
+                            assert launch.headers["location"] == quote(decoded, safe=":/%#?=@[]!$&'()*+,;")
                         finally:
                             await launch.aclose()
                 bad = await client.get("/redirect2external", params={"link": "aHR0cHM6Ly9leGFtcGxlLmNvbQ==", "sig": "0" * 64})
