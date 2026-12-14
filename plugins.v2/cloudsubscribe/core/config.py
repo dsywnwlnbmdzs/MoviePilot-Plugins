@@ -15,19 +15,25 @@ from app.log import logger
 from app.schemas.types import MediaType
 
 from .media import tmdb_id_of
-from ..utils.account_strm import enabled as scoped_enabled
+from ..utils.account_strm import enabled as scoped_enabled, playback_origin
 
 DEFAULT_AUTO_SUBSCRIBE_USERNAME = "网盘订阅助手"
 
 
 def apply_local_media_defaults(config):
-    """Use the deployment's shared STRM mount and private playback port."""
+    """Keep the managed mount and listener, allow a client-reachable origin."""
     import os
     if os.getenv("MP_HARDENED") == "1" and os.getenv("CS_SCOPED_STRM") == "1":
+        base = str(config.get("strm_base_url") or "").strip().rstrip("/")
+        if base in {"", "http://172.17.0.1:9527", "http://moviepilot:9527"}:
+            base = os.getenv("CS_STRM_DEFAULT_ORIGIN", "").strip() or "http://moviepilot:9527"
+            # Loopback is not a usable common origin for two containers.
+            if base == "http://127.0.0.1:9527":
+                base = "http://moviepilot:9527"
         config.update({
             "local_resource_path": "/strm",
             "strm_generate_enabled": True,
-            "strm_base_url": "http://moviepilot:9527",
+            "strm_base_url": playback_origin(base, 9527),
             "strm_proxy_enabled": True,
             "strm_proxy_port": 9527,
             "strm_proxy_route": "d",
