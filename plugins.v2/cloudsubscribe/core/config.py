@@ -58,6 +58,7 @@ class UIConfig:
             "webhook_method": "POST",
             "webhook_timeout": 10,
             "cron": "30 2,10,18 * * *",
+            "scheduled_subscribe_enabled": True,
             "auto_subscribe_enabled": False,
             "auto_subscribe_onlyonce": False,
             "auto_subscribe_cron": "0 8 * * *",

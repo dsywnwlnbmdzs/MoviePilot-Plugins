@@ -1079,11 +1079,13 @@ function notify(text, type = "success") {
 }
 
 async function runScopedMaintenance(action) {
-  if (scopedActionBusy.value || !["scan", "inbox"].includes(action)) return
+  if (scopedActionBusy.value || !["scan", "inbox", "scan_status"].includes(action)) return
   scopedActionBusy.value = action
   scopedActionResult.value = null
   const labels = {
     complete: "完成", partial: "部分完成", busy: "任务正在运行", disabled: "未启用",
+    running: "正在扫描", never: "尚未扫描", startup_skipped: "启动扫描已消费或取消",
+    missing_local_root: "未配置 STRM 本地目录",
     not_connected: "未连接", unverified_account: "账号未确认",
     missing_explicit_media_root: "请指定媒体库根目录", listener_unavailable: "播放代理不可用",
     failed: "失败", review: "待检查", native_tasks_pending: "有未完成转存任务",
@@ -1099,17 +1101,25 @@ async function runScopedMaintenance(action) {
     const data = response.data?.data || response.data || {}
     const details = Object.entries(data.drives || {}).map(([drive, value]) => {
       const name = drive === "115" ? "115" : drive === "quark" ? "夸克" : drive
-      if (action === "scan") {
-        const state = value.complete ? "扫描完成" : label(value.status || "scan_incomplete")
+      if (action === "scan" || action === "scan_status") {
+        const state = value.status === "running" ? "正在扫描" : value.complete ? "扫描完成" : label(value.status || "scan_incomplete")
         const cleanup = value.cleanup
-        return name + "：" + state + "，新增 " + (value.created || 0) + "，保留 " + (value.unchanged || 0)
+        return name + "：" + state + "，目录 " + (value.directories || 0) + "，媒体 " + (value.files || 0)
+          + "，新增 " + (value.created || 0) + "，保留 " + (value.unchanged || 0)
+          + "，读取失败 " + (value.read_failed || 0) + "，冲突 " + (value.conflicts || 0)
+          + "，无效 " + (value.invalid || 0) + (value.limited ? "，达到扫描上限" : "")
+          + (value.cancelled ? "，已取消" : "") + (value.error_type ? "，错误：" + value.error_type : "")
           + (cleanup ? "，清理 " + (cleanup.quarantined || 0) + "（" + label(cleanup.status) + "）" : "")
       }
       return name + "：" + label(value.status) + "，发现 " + (value.discovered || 0) + "，移库 " + (value.moved || 0)
         + "，待检查 " + ((value.review || 0) + (value.unrecognized || 0))
     })
     const refresh = { requested: "已请求刷新", retry_pending: "待重试", disabled: "未启用", unchanged: "无变化", not_configured: "未配置" }
-    const text = [label(data.status || "failed"), ...details,
+    const text = [label(data.status || "failed"),
+      ...(data.started_at ? ["开始：" + new Date(data.started_at * 1000).toLocaleString()] : []),
+      ...(data.finished_at ? ["结束：" + new Date(data.finished_at * 1000).toLocaleString()] : []),
+      ...(Number.isFinite(data.elapsed_ms) ? ["耗时 " + Math.round(data.elapsed_ms / 1000) + " 秒"] : []),
+      ...(data.error_type ? ["错误：" + data.error_type] : []), ...details,
       ...(data.emby_refresh ? ["Emby：" + (refresh[data.emby_refresh] || data.emby_refresh)] : [])].join("；")
     scopedActionResult.value = { action, text }
     notify(text, response.success && data.status === "complete" ? "success" : "warning")
