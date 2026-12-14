@@ -142,14 +142,14 @@ async def run():
                 assert urlsplit(media[0]["Path"]).path.startswith("/emby/cs-media/123/")
                 assert not urlsplit(media[0]["Path"]).query and token not in media[0]["Path"]
                 assert urlsplit(media[0]["DirectStreamUrl"]).path == "/emby/videos/123/stream.mkv"
-                assert media[0]["Name"] == "Drive-115/movie.mkv"
+                assert media[0]["Name"] == "Drive-115 - movie.mkv"
                 assert urlsplit(media[0]["Path"]).netloc == "media.example:8097"
                 assert "moviepilot:9527" not in str(media)
                 assert urlsplit(media[1]["Path"]).path.rsplit("/", 1)[-1] == "Drive-Quark - movie.mp4"
                 assert not urlsplit(media[1]["Path"]).query and token not in media[1]["Path"]
                 assert parse_qs(urlsplit(media[1]["DirectStreamUrl"]).query)["MediaSourceId"] == ["source2"]
                 assert media[1]["Size"] == 104857600
-                assert media[1]["Name"] == "Drive-Quark/movie.mp4"
+                assert media[1]["Name"] == "Drive-Quark - movie.mp4"
                 assert (await client.get(media[0]["Path"], params={"MediaSourceId": "source2"})).status_code == 400
                 assert (await client.get(media[0]["Path"], params={"api_key": "wrong"})).status_code == 403
                 assert (await client.get(media[0]["Path"].replace("movie.mkv", "wrong.mkv"))).status_code == 404
@@ -166,10 +166,10 @@ async def run():
                 item = await client.get("/emby/users/user1/items/123", params={"api_key": token, "Fields": "MediaSources"})
                 assert item.status_code == 200
                 catalog = item.json()
-                assert catalog["MediaSources"][0]["Name"] == "Drive-115/movie.mkv"
+                assert catalog["MediaSources"][0]["Name"] == "Drive-115 - movie.mkv"
                 assert catalog["MediaSources"][0]["Size"] == 68719476736
-                assert catalog["MediaSources"][0]["Path"] == "Drive-115/movie.mkv"
-                assert catalog["MediaSources"][1]["Path"] == "Drive-Quark/movie.mp4"
+                assert catalog["MediaSources"][0]["Path"] == "Drive-115 - movie.mkv"
+                assert catalog["MediaSources"][1]["Path"] == "Drive-Quark - movie.mp4"
                 # No client-specific presentation branches. Every catalog
                 # shows plain names, while PlaybackInfo stays playable.
                 for ua in ("Infuse/8", "SenPlayer/2", "Emby/4", "VLC/3", "nPlayer", "Unknown/1", ""):
@@ -178,8 +178,8 @@ async def run():
                         headers={"User-Agent": ua})
                     assert result.status_code == 200
                     displayed = result.json()["MediaSources"]
-                    assert [x["Path"] for x in displayed] == ["Drive-115/movie.mkv", "Drive-Quark/movie.mp4"]
-                    assert [x["Name"] for x in displayed] == ["Drive-115/movie.mkv", "Drive-Quark/movie.mp4"]
+                    assert [x["Path"] for x in displayed] == ["Drive-115 - movie.mkv", "Drive-Quark - movie.mp4"]
+                    assert [x["Name"] for x in displayed] == ["Drive-115 - movie.mkv", "Drive-Quark - movie.mp4"]
                     assert [x["Size"] for x in displayed] == [68719476736, 104857600]
                     assert urlsplit(displayed[0]["DirectStreamUrl"]).path == "/emby/videos/123/stream.mkv"
                     assert parse_qs(urlsplit(displayed[1]["DirectStreamUrl"]).query)["MediaSourceId"] == ["source2"]

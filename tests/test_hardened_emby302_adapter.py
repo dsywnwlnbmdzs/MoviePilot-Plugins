@@ -498,7 +498,7 @@ def test_infuse_path_uses_connected_origin(adapter, host, scheme):
         await obj.prepare_info(req, data, '123', b'{}', force)
         source = data['MediaSources'][0]
         assert source['Path'].startswith(scheme+'://'+host+'/emby/cs-media/123/')
-        assert source['Name'] == 'Drive-115/movie.mkv'
+        assert source['Name'] == 'Drive-115 - movie.mkv'
         assert source['Size'] == 123
         assert source['Protocol'] == 'Http'
         assert source['IsRemote'] is True
@@ -524,7 +524,7 @@ def test_infuse_catalog_exact_version_paths(adapter):
     obj.decorate(data, request=req)
     assert [s['Id'] for s in data['MediaSources']] == ['source1', 'other']
     for ms, drive in zip(data['MediaSources'], ['Drive-115', 'Drive-Quark']):
-        assert ms['Path'] == drive + '/movie.mkv'
+        assert ms['Path'] == drive + ' - movie.mkv'
         assert ms['Name'] == ms['Path']
         assert ms['Size'] == 123
         assert parse_qs(urlsplit(ms['DirectStreamUrl']).query)['MediaSourceId'] == [ms['Id']]
@@ -580,7 +580,7 @@ def test_iso_strm_source_preserves_iso_in_playback_info(adapter):
     assert media["Container"] == "iso"
     assert media["VideoType"] == "Iso"
     assert urlsplit(media["Path"]).path.endswith("/Drive-115 - movie.iso")
-    assert media["Name"] == "Drive-115/movie.iso"
+    assert media["Name"] == "Drive-115 - movie.iso"
     assert urlsplit(media["DirectStreamUrl"]).path.endswith("/stream.iso")
 
 
@@ -593,7 +593,7 @@ def test_iso_catalog_preserves_extension(adapter):
     media = data["MediaSources"][0]
     assert media["Container"] == "iso"
     assert media["VideoType"] == "Iso"
-    assert media["Path"] == "Drive-115/movie.iso"
+    assert media["Path"] == "Drive-115 - movie.iso"
     assert media["Name"] == media["Path"]
     assert urlsplit(media["DirectStreamUrl"]).path.endswith("/stream.iso")
     assert data["Path"] == media["Path"]

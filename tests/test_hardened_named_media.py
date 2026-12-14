@@ -58,8 +58,9 @@ class NamedMediaTest(unittest.TestCase):
     def test_uniform_catalog_display(self):
         for drive, label in [('115', 'Drive-115'), ('quark', 'Drive-Quark')]:
             for name in ('盗梦空间 [4K].iso', 'film #1? 100%.mkv', 'x'*251+'.iso'):
-                self.assertEqual(module.media_display_path(drive, name), label + '/' + name)
-                self.assertEqual(module.catalog_display_path('http://fixture', drive, name), label + '/' + name)
+                self.assertEqual(module.media_display_path(drive, name), label + ' - ' + name)
+                self.assertEqual(module.media_display_path(drive, name).rsplit('/', 1)[-1], label + ' - ' + name)
+                self.assertEqual(module.catalog_display_path('http://fixture', drive, name), label + ' - ' + name)
                 leaf = module.media_label(drive, name)
                 self.assertEqual(leaf, label + ' - ' + name)
                 path = module.readable_iri(named_path(KEY, '123', 'source1', TOKEN, leaf))

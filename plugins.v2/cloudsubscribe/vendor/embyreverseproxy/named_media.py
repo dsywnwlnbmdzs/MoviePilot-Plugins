@@ -104,15 +104,15 @@ _DRIVE_NAMES = {"115": "Drive-115", "quark": "Drive-Quark"}
 def media_display_path(drive, filename):
     if not valid_filename(filename) or drive not in _DRIVE_NAMES:
         return None
-    return _DRIVE_NAMES[drive] + "/" + filename
+    # Put the drive in the basename itself: some clients discard every
+    # directory segment before the final slash.
+    return _DRIVE_NAMES[drive] + " - " + filename
 
 
 def media_label(drive, filename):
-    if not media_display_path(drive, filename):
-        return None
-    # A URL basename cannot include a slash. Retain the drive for clients
-    # which display only the final segment, even for a 255-byte filename.
-    return _DRIVE_NAMES[drive] + " - " + filename
+    # Identical presentation label and playback basename; existing
+    # encrypted playback URLs and their signatures remain unchanged.
+    return media_display_path(drive, filename)
 
 
 def valid_named_filename(value):

@@ -186,7 +186,8 @@ def rewrite_metadata(payload, *, origin, route, read_local, lookup, preserve_dir
                          if isinstance(p, str) and local(p) == value and safe_name(Path(p).name)), None)
         if not safe_name(name):
             name = next((n for n in (source.get("Name"), parent.get("Name")) if safe_name(n)), "STRM")
-        return f"/strm/{DRIVE_NAMES[drive]}/{name}", f"{LABELS[drive]} | {name}"
+        label = f"{DRIVE_NAMES[drive]} - {name}"
+        return label, label
 
     def visit(node, parent=None):
         nonlocal changed
