@@ -17,7 +17,7 @@ from .runtime import sync_lock
 from ..cloud import CloudDriveCapability
 from ..media import recognize_media, tmdb_id_of
 from ..api.media_view import save_names
-from ...utils.account_strm import DRIVE_NAMES, account_root, enabled, sign_path, validate_origin
+from ...utils.account_strm import DRIVE_NAMES, account_root, enabled, sign_path, playback_origin
 from ...utils.scoped_scan import write_new
 from ...utils.scoped_inbox import (InboxRejected, discover, exact_title, move_verified,
                                   observe, offline_clear, roots, root_path, safe_name, inbox_interval)
@@ -186,7 +186,7 @@ def run_inbox(owner):
         if not config.get("strm_proxy_enabled"):
             return {"status": "listener_unavailable"}
         port = int(config.get("strm_proxy_port") or 0)
-        origin = validate_origin(StrmGenerator.with_port(config.get("strm_base_url"), port), port)
+        origin = playback_origin(config.get("strm_base_url"), port)
         route = StrmGenerator.proxy_route_segment(config.get("strm_proxy_route", ""))
         extensions = config.get("video_extensions") or [".mkv", ".mp4", ".avi", ".iso"]
         if isinstance(extensions, str):
