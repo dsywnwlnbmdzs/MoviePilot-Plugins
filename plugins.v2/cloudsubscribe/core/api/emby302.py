@@ -55,6 +55,46 @@ def token(request):
     return value if value and len(value) <= 2048 and all(33 <= ord(c) <= 126 for c in value) else None
 
 
+def client_origin(request):
+    # Derive the externally reachable origin from the current connection,
+    # not the Docker service URL, nor an untrusted forwarded-host header.
+    try:
+        host = request.headers.get("host")
+        if host is None:
+            host = request.url.netloc
+        scheme = request.scope.get("scheme", "http")
+        if scheme not in {"http", "https"} or not re.fullmatch(r"[A-Za-z0-9.\-:\[\]]+", host):
+            return None
+        parsed = urlsplit(f"{scheme}://{host}")
+        if not parsed.hostname or parsed.username or parsed.password:
+            return None
+        if parsed.port == 0:
+            return None
+        return f"{scheme}://{host}"
+    except (ValueError, TypeError):
+        return None
+
+
+def playback_url(item_id, sid, key, *, audio=False, session=None):
+    if not isinstance(item_id, str) or not _ID.fullmatch(item_id):
+        return None
+    if not isinstance(sid, str) or not _ID.fullmatch(sid):
+        return None
+    pairs = [("Static", "true"), ("MediaSourceId", sid), ("api_key", key)]
+    if isinstance(session, str) and _ID.fullmatch(session):
+        pairs.append(("PlaySessionId", session))
+    kind = "audio" if audio else "videos"
+    return f"/{kind}/{item_id}/stream?" + urlencode(pairs)
+
+
+def client_source_path(source, absolute):
+    # Clients such as Infuse can use Path directly instead of DirectStreamUrl.
+    source["Path"] = absolute
+    source["Protocol"] = "Http"
+    source["IsRemote"] = True
+    source.pop("RequiredHttpHeaders", None)
+
+
 def sensitive_headers(request):
     # Ordinary MediaBrowser device identification without Token is not secret.
     return bool(any(request.headers.get(name) for name in (
@@ -265,11 +305,57 @@ class ManagedPlayback:
         except (ScopeError, ValueError, TypeError):
             return None
 
-    def decorate(self, data):
+    def decorate(self, data, request=None, item_id=None):
+        # Catalog responses are not playback grants. Keep original references
+        # until the presentation rewrite is complete, then expose only
+        # same-origin, authenticated Emby routes for verified media sources.
+        key = token(request) if request is not None else None
+        base = client_origin(request) if key else None
+        paths = []
+
+        def collect(node, root=False):
+            if isinstance(node, list):
+                for child in node:
+                    collect(child)
+            elif isinstance(node, dict):
+                item = node.get("Id") or (item_id if root else None)
+                sources = node.get("MediaSources")
+                if isinstance(sources, list) and isinstance(item, str) and _ID.fullmatch(item):
+                    item_ref = self.reference(node)
+                    matching = []
+                    for source in sources:
+                        if not eligible(source, item):
+                            continue
+                        ref = self.reference(source)
+                        if not ref:
+                            continue
+                        url = playback_url(item, source.get("Id"), key,
+                                           audio=str(node.get("Type", "")).lower() == "audio"
+                                           or str(source.get("Type", "")).lower() == "audio")
+                        if not url:
+                            continue
+                        absolute = base + url
+                        paths.append((source, absolute, True))
+                        if item_ref and ref == item_ref:
+                            matching.append(absolute)
+                    if len(matching) == 1:
+                        paths.append((node, matching[0], False))
+                for field, child in node.items():
+                    if field != "MediaSources" and isinstance(child, (dict, list)):
+                        collect(child)
+
+        if base:
+            collect(data, root=True)
         with name_lookup(self.owner.get_data_path(), include_size=True) as lookup:
-            return rewrite_metadata(data, origin=self.origin, route=self.route,
+            changed = rewrite_metadata(data, origin=self.origin, route=self.route,
                 read_local=lambda path: self.read_strm(self.root, path), lookup=lookup,
                 preserve_direct_play=True)
+        for node, absolute, is_source in paths:
+            if is_source:
+                client_source_path(node, absolute)
+            else:
+                node["Path"] = absolute
+        return changed or bool(paths)
 
     async def prepare_info(self, request, data, item_id, body, upstream_direct_play):
         if not response_ok(data) or not _ID.fullmatch(item_id):
@@ -290,8 +376,9 @@ class ManagedPlayback:
             return (any(str(v).lower() in {"false", "0"} for v in query_values(request, name))
                     or str(settings.get(name, "")).lower() in {"false", "0"})
         if disabled("isplayback"):
-            self.decorate(data)
+            self.decorate(data, request=request, item_id=item_id)
             return
+        base = client_origin(request)
         prepared = []
         with name_lookup(self.owner.get_data_path(), include_size=True) as lookup:
             for source in data["MediaSources"]:
@@ -325,8 +412,15 @@ class ManagedPlayback:
                 # same-origin Emby API key. Never propagate it to the CDN.
                 pairs.append(("api_key", key))
                 source["DirectStreamUrl"] = p.path + "?" + urlencode(pairs)
-                source.pop("RequiredHttpHeaders", None)
+                # Save the original reference before rewriting the public DTO.
                 prepared.append((source["Id"], source["Path"], ref))
+                source.pop("RequiredHttpHeaders", None)
+                if base:
+                    client_source_path(source, base + source["DirectStreamUrl"])
+                    for field in ("EncoderPath", "ProbePath"):
+                        if self.reference({"Path": source.get(field)}) == ref:
+                            source[field] = source["Path"]
+                    record("CLIENT_PATH_8097")
         self.prime_sources(request, key, item_id, settings, data["MediaSources"], prepared)
         record("INFO_DIRECT_READY" if prepared else "INFO_NO_SIGNED_SOURCE")
 
