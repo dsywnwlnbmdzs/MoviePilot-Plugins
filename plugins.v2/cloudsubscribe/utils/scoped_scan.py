@@ -1,6 +1,7 @@
 """Bounded STRM reconciliation; only identical signed references may change origin."""
 from __future__ import annotations
 
+import ctypes
 import os
 import secrets
 import stat
@@ -76,10 +77,24 @@ def _existing(fd, name, payload, *, update_origin=False):
         os.close(existing)
 
 
+def _rename_noreplace(fd, old, new):
+    """Atomic Linux rename; never replace an existing destination."""
+    try:
+        rename = ctypes.CDLL(None, use_errno=True).renameat2
+    except AttributeError:
+        return False
+    rename.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+    rename.restype = ctypes.c_int
+    # RENAME_NOREPLACE. If unavailable on this filesystem, fail closed.
+    return rename(fd, os.fsencode(old), fd, os.fsencode(new), 1) == 0
+
+
 def write_new(root, directories, name, content, *, update_origin=False, legacy_name=None):
-    """Create a file or migrate its origin only with the exact same signed path."""
+    """Create or reconcile a STRM, migrating only a matching signed ISO."""
     if not all(safe_name(part) for part in (*directories, name)) or (
-            legacy_name is not None and (not safe_name(legacy_name) or legacy_name == name)):
+            legacy_name is not None and (not safe_name(legacy_name)
+                or not legacy_name.endswith(".strm") or name != legacy_name[:-5] + ".iso.strm"
+                or not update_origin)):
         raise ScopeError("Invalid local media path")
     payload = content.encode("utf-8")
     if len(payload) > 8192:
@@ -96,14 +111,21 @@ def write_new(root, directories, name, content, *, update_origin=False, legacy_n
             os.close(fd)
             fd = child
         existing = _existing(fd, name, payload, update_origin=update_origin)
-        # Avoid duplicate library items from an older ISO double suffix.
-        # Never delete or overwrite an existing library entry. Report a
-        # conflict until that matching legacy file is explicitly renamed.
-        if existing is None and legacy_name is not None and _existing(
+        # The provider has identified this item as ISO and generated the
+        # expected signed reference. Compare the complete account/file/MAC
+        # before moving an old .strm. The scanner is serialized and the
+        # media server mounts this tree read-only. Never replace a target.
+        migrated = False
+        if legacy_name is not None and _existing(
                 fd, legacy_name, payload, update_origin=True) in ("unchanged", "origin_changed"):
-            return "conflicts"
+            if existing is not None or not _rename_noreplace(fd, legacy_name, name):
+                return "conflicts"
+            migrated = True
+            existing = _existing(fd, name, payload, update_origin=True)
+            if existing not in ("unchanged", "origin_changed"):
+                return "conflicts"
         if existing not in (None, "origin_changed"):
-            return existing
+            return "updated" if migrated and existing == "unchanged" else existing
         temp = ".strm-scan-" + secrets.token_hex(16)
         new = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=fd)
         with os.fdopen(new, "wb") as output:
@@ -208,13 +230,12 @@ def scan_account(*, reader, reference, provider, key, root, cloud_root, origin, 
                 iso = Path(item.name).suffix.lower() == ".iso"
                 path = sign_path(key, route, provider.key, provider.playback_binding,
                                  str(values.get(reference.proxy_identifier) or ""), iso=iso)
-                # All formats share the original .strm naming convention.
-                # The signed URL still carries .iso for optical-disc playback.
-                output_name = Path(item.name).stem + ".strm"
-                legacy_name = Path(item.name).stem + ".iso.strm" if iso else None
+                # Follow Infuse's documented optical-disc naming convention.
+                legacy_name = Path(item.name).stem + ".strm"
+                output_name = Path(item.name).stem + ".iso.strm" if iso else legacy_name
                 value = origin + path
                 outcome = write_new(root, (*account_parts, *relative), output_name, value,
-                                    update_origin=True, legacy_name=legacy_name)
+                                    update_origin=True, legacy_name=legacy_name if iso else None)
                 setattr(result, outcome, getattr(result, outcome) + 1)
                 if outcome in {"created", "unchanged", "updated"}:
                     if record_name is not None:

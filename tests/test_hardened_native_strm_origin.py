@@ -82,56 +82,77 @@ class OriginTests(unittest.TestCase):
             root = Path(directory)
             self.assertEqual(scan.write_new(root, (), "movie.strm", old), "created")
             self.assertEqual(scan.write_new(root, (), "movie.iso.strm", new,
-                update_origin=True, legacy_name="movie.strm"), "conflicts")
-            self.assertFalse((root / "movie.iso.strm").exists())
-            (root / "movie.strm").rename(root / "movie.iso.strm")
-            self.assertEqual(scan.write_new(root, (), "movie.iso.strm", new,
                 update_origin=True, legacy_name="movie.strm"), "updated")
+            self.assertFalse((root / "movie.strm").exists())
+            self.assertEqual(scan.write_new(root, (), "movie.iso.strm", new,
+                update_origin=True, legacy_name="movie.strm"), "unchanged")
             self.assertEqual((root / "movie.iso.strm").read_text(), new)
             self.assertEqual(scan.write_new(root, (), "movie.iso.strm", old,
                 update_origin=True), "conflicts")
 
-    def test_uniform_iso_names_and_existing_signed_links(self):
+    def test_iso_scan_migration_for_each_drive(self):
+        for drive in ("115", "quark"):
+            for suffix in ("", ".iso"):
+                with self.subTest(drive=drive, suffix=suffix), tempfile.TemporaryDirectory() as directory:
+                    key = b"x" * 32
+                    tag = account.binding(key, drive, "42")
+                    provider = types.SimpleNamespace(key=drive, playback_binding=tag)
+                    reader = types.SimpleNamespace(
+                        refresh_directories=lambda: None,
+                        resolve_directory=lambda path, create=False: types.SimpleNamespace(checked=True, directory_id="root"),
+                        list_directory=lambda directory_id: types.SimpleNamespace(checked=True, files=[
+                            types.SimpleNamespace(name="disc.iso", is_directory=False, id="abc123", size=87341596672),
+                            types.SimpleNamespace(name="video.mkv", is_directory=False, id="def456", size=1024),
+                        ]),
+                    )
+                    reference = types.SimpleNamespace(proxy_identifier="pickcode",
+                        reference_values=lambda item: {"pickcode": item.id})
+                    origin = "http://moviepilot:9527"
+                    old = origin + account.sign_path(key, "d", drive, tag, "abc123")
+                    root = Path(directory)
+                    account_dir = root / account.DRIVE_NAMES[drive]
+                    account_dir.mkdir()
+                    legacy = account_dir / "disc.strm"
+                    canonical = account_dir / "disc.iso.strm"
+                    legacy.write_text(old + suffix)
+                    observations = {}
+                    kwargs = dict(reader=reader, reference=reference, provider=provider, key=key,
+                        root=root, cloud_root="/movies", origin=origin, route="d",
+                        extensions=[".iso", ".mkv"], still_current=lambda: True,
+                        record_metadata=observations.__setitem__)
+                    result = scan.scan_account(**kwargs)
+                    self.assertEqual((result.updated, result.created, result.conflicts), (1, 1, 0))
+                    self.assertFalse(legacy.exists())
+                    self.assertEqual(canonical.read_text(), old + ".iso")
+                    self.assertTrue((account_dir / "video.strm").exists())
+                    self.assertEqual(observations[old + ".iso"], ("disc.iso", 87341596672))
+                    self.assertEqual(scan.scan_account(**kwargs).unchanged, 2)
+                    legacy.write_text(old)
+                    self.assertEqual(scan.scan_account(**kwargs).conflicts, 1)
+                    self.assertEqual(legacy.read_text(), old)
+                    self.assertEqual(canonical.read_text(), old + ".iso")
+
+    def test_iso_migration_does_not_replace_other_files(self):
         key = b"x" * 32
         tag = account.binding(key, "115", "42")
-        provider = types.SimpleNamespace(key="115", playback_binding=tag)
-        reader = types.SimpleNamespace(
-            refresh_directories=lambda: None,
-            resolve_directory=lambda path, create=False: types.SimpleNamespace(checked=True, directory_id="root"),
-            list_directory=lambda directory_id: types.SimpleNamespace(checked=True, files=[
-                types.SimpleNamespace(name="disc.iso", is_directory=False, id="abc123", size=87341596672),
-                types.SimpleNamespace(name="video.mkv", is_directory=False, id="def456", size=1024),
-            ]),
-        )
-        reference = types.SimpleNamespace(proxy_identifier="pickcode",
-            reference_values=lambda item: {"pickcode": item.id})
-        origin = "http://moviepilot:9527"
-        old = origin + account.sign_path(key, "d", "115", tag, "abc123")
+        old = "http://moviepilot:9527" + account.sign_path(key, "d", "115", tag, "disc")
+        other = "http://moviepilot:9527" + account.sign_path(key, "d", "115", tag, "other")
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            account_dir = root / "Drive-115"
-            account_dir.mkdir()
-            legacy = account_dir / "disc.iso.strm"
-            canonical = account_dir / "disc.strm"
-            legacy.write_text(old + ".iso")
-            kwargs = dict(reader=reader, reference=reference, provider=provider, key=key,
-                root=root, cloud_root="/movies", origin=origin, route="d",
-                extensions=[".iso", ".mkv"], still_current=lambda: True)
-            result = scan.scan_account(**kwargs)
-            self.assertEqual(result.conflicts, 1)
-            self.assertFalse(canonical.exists())
-            self.assertEqual(legacy.read_text(), old + ".iso")
-            self.assertTrue((account_dir / "video.strm").exists())
-            # An explicit rename preserves the signed URL and the media index.
-            legacy.rename(canonical)
-            self.assertEqual(scan.scan_account(**kwargs).unchanged, 2)
+            legacy = root / "disc.strm"
+            canonical = root / "disc.iso.strm"
+            legacy.write_text(old)
+            canonical.write_text(other)
+            self.assertEqual(scan.write_new(root, (), canonical.name, old + ".iso",
+                update_origin=True, legacy_name=legacy.name), "conflicts")
+            self.assertEqual(legacy.read_text(), old)
+            self.assertEqual(canonical.read_text(), other)
+            canonical.unlink()
+            legacy.write_text(other)
+            self.assertEqual(scan.write_new(root, (), canonical.name, old + ".iso",
+                update_origin=True, legacy_name=legacy.name), "created")
+            self.assertEqual(legacy.read_text(), other)
             self.assertEqual(canonical.read_text(), old + ".iso")
-            # Pre-existing original names can upgrade in place, without a
-            # duplicate .iso.strm or loss of the ISO playback suffix.
-            canonical.write_text(old)
-            self.assertEqual(scan.scan_account(**kwargs).updated, 1)
-            self.assertEqual(canonical.read_text(), old + ".iso")
-            self.assertFalse(legacy.exists())
 
     def test_do_not_overwrite_symlink(self):
         with tempfile.TemporaryDirectory() as directory:
