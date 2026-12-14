@@ -144,7 +144,7 @@ def name_lookup(directory, *, include_size=False):
             db.close()
 
 
-def rewrite_metadata(payload, *, origin, route, read_local, lookup):
+def rewrite_metadata(payload, *, origin, route, read_local, lookup, preserve_direct_play=False):
     """Rewrite only the presentation of scoped STRMs; keep real probe results.
 
     The Path is a display path, not a client-accessible file. Managed sources
@@ -202,7 +202,7 @@ def rewrite_metadata(payload, *, origin, route, read_local, lookup):
                     source["Size"] = size
                     if len(sources) == 1 and node.get("Type") in {"Movie", "Episode", "Video"}:
                         node["Size"] = size
-                if "SupportsDirectPlay" in source:
+                if not preserve_direct_play and "SupportsDirectPlay" in source:
                     source["SupportsDirectPlay"] = False
                 # Never hand the private upstream HTTP headers to a client.
                 source.pop("RequiredHttpHeaders", None)
