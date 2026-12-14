@@ -104,25 +104,50 @@ def test_force_direct_for_verified_source(adapter):
         for s in data['MediaSources']:
             s['SupportsDirectPlay'] = True
             s['DirectStreamUrl'] = f'/videos/{item}/stream?Static=true&MediaSourceId=source1'
-    asyncio.run(obj.prepare_info(request(), data, '123', b'{}', force))
+    asyncio.run(obj.prepare_info(request(), data, '123', b'{"EnableDirectPlay":false,"EnableDirectStream":false}', force))
     assert data['MediaSources'][0]['SupportsDirectPlay']
     assert 'api_key=test-token' in data['MediaSources'][0]['DirectStreamUrl']
     assert data['MediaSources'][0]['Size'] == 123
     api.handle_request.assert_not_called()
 
 
-@pytest.mark.parametrize('name,query', [('stream.m3u8','Static=true'),('stream','Static=false'),('stream','VideoCodec=h264'),('', 'Static=true')])
-def test_native_routes_are_not_redirected(adapter, name, query):
+@pytest.mark.parametrize('name,query', [
+    ('stream', 'Static=false'), ('stream', 'VideoCodec=h264&AudioCodec=aac'),
+    ('stream.mkv', 'StartTimeTicks=12345&MaxStreamingBitrate=1000000'),
+    ('stream.mp4', 'MediaSourceId=source1'), ('original', ''),
+    ('master.m3u8', 'VideoCodec=h264'), ('video.unknown', 'Static=false'),
+])
+def test_ddsrem_media_route_ignores_custom_static_restrictions(adapter, name, query):
     obj, api, calls, _ = setup(adapter)
-    assert asyncio.run(obj.redirect(request(query='api_key=test-token&'+query), '123', name)) is None
+    req = request('/videos/123/'+name, query='api_key=test-token&'+query)
+    assert asyncio.run(obj.redirect(req, '123', name)).status_code == 302
+    api.handle_request.assert_called_once()
+
+
+@pytest.mark.parametrize('path', ['/items/123/download', '/emby/items/123/file', '/sync/jobitems/123/file'])
+def test_download_authorization_stays_native(adapter, path):
+    obj, api, calls, _ = setup(adapter)
+    assert asyncio.run(obj.redirect(request(path), '123', '')) is None
     assert not calls
     api.handle_request.assert_not_called()
 
 
-@pytest.mark.parametrize('sources', [[source(Path='https://invalid.example/forged')], [source(RequiresOpening=True)], [source(), source(Id='other')]])
-def test_invalid_or_ambiguous_reference(adapter, sources):
+@pytest.mark.parametrize('sources', [[source(Path='https://invalid.example/forged')], [source(RequiresOpening=True)]])
+def test_invalid_reference(adapter, sources):
     obj, api, calls, _ = setup(adapter, sources)
     assert asyncio.run(obj.redirect(request(query='api_key=test-token&Static=true'), '123', 'stream')) is None
+    api.handle_request.assert_not_called()
+
+
+def test_multiple_sources_use_first_valid_reference_without_source_id(adapter):
+    obj, api, calls, _ = setup(adapter, [source(Path='https://invalid.example/forged'), source(Id='other')])
+    assert asyncio.run(obj.redirect(request(query='api_key=test-token'), '123', 'stream')).status_code == 302
+    api.handle_request.assert_called_once()
+
+
+def test_explicit_source_id_never_falls_back_to_other_source(adapter):
+    obj, api, calls, _ = setup(adapter, [source(Path='https://invalid.example/forged'), source(Id='other')])
+    assert asyncio.run(obj.redirect(request(), '123', 'stream')) is None
     api.handle_request.assert_not_called()
 
 
