@@ -31,9 +31,7 @@ from .media_view import catalog_route, name_lookup, rewrite_metadata, source_mat
 
 _ID = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
 _PLAY = re.compile(r"/(?:emby/)?Items/([A-Za-z0-9_-]{1,128})/PlaybackInfo/?$", re.I)
-_STREAM = re.compile(r"/(?:emby/)?Videos?/([A-Za-z0-9_-]{1,128})/stream(?:\.[A-Za-z0-9]{1,12})?/?$", re.I)
-_USER_ROUTE = re.compile(r"/(?:emby/)?Users/([A-Za-z0-9_-]{1,128})(?:/Items(?:/[^/]+)?/?)?$", re.I)
-_FAST_LOG = logging.getLogger("uvicorn.error")
+_STREAM = re.compile(r"/(?:emby/)?Videos/([A-Za-z0-9_-]{1,128})/stream(?:\.[A-Za-z0-9]{1,12})?/?$", re.I)
 _HOP = {b"connection", b"keep-alive", b"proxy-authenticate", b"proxy-authorization", b"te", b"trailer", b"transfer-encoding", b"upgrade"}
 _AUTH_KEYS = {"api_key", "x-emby-token", "x-mediabrowser-token"}
 _MAX_JSON = 8 * 1024 * 1024
@@ -79,39 +77,6 @@ def token_and_query(req):
 def query_value(req, key):
     values = [v for k, v in req.query_params.multi_items() if k.lower() == key.lower()]
     return values[0] if len(values) == 1 else ""
-
-
-def playback_user(req, body=b""):
-    """Collect consistent identity hints; Emby must still validate the user."""
-    values = [v for k, v in req.query_params.multi_items() if k.lower() == "userid"]
-    for name in ("authorization", "x-emby-authorization"):
-        for value in req.headers.getlist(name):
-            values.extend(re.findall(r'\bUserId\s*=\s*"([^"\r\n]+)"', value, re.I))
-    values.extend(req.headers.getlist("x-emby-user-id"))
-    if body:
-        try:
-            obj = json.loads(body)
-            if isinstance(obj, dict):
-                values.extend(str(v) for k, v in obj.items() if k.lower() == "userid" and v)
-        except (ValueError, UnicodeError):
-            return None
-    unique = set(values)
-    if not unique:
-        return ""
-    return next(iter(unique)) if len(unique) == 1 and _ID.fullmatch(next(iter(unique))) else None
-
-
-def static_source(source):
-    """Never turn a transcode, opening/live session or incompatible source into original bytes."""
-    return (isinstance(source, dict) and not source.get("IsInfiniteStream")
-            and not source.get("RequiresOpening") and not source.get("RequiresClosing")
-            and not source.get("LiveStreamId") and not source.get("OpenToken")
-            and bool(source.get("SupportsDirectPlay") or source.get("SupportsDirectStream")))
-
-
-def fast_log(reason):
-    # Fixed reason codes only; never emit URL, UA, identifiers or token values.
-    _FAST_LOG.warning("CS_PLAYBACK=%s", reason)
 
 
 def origin(value):
@@ -180,7 +145,6 @@ class Gateway:
             else:
                 raise ValueError("literal download IP forbidden")
         self.grants = OrderedDict()
-        self.users = OrderedDict()
         self.transport = transport  # only injected by synthetic tests
         self.delete_owner = delete_owner
         self.media_names_dir = media_names_dir
@@ -264,35 +228,6 @@ class Gateway:
                    and str(s.get("Protocol", "")).lower() == "http"]
         return content if len(matches) == 1 else None
 
-    def remember_user(self, fingerprint, user):
-        if not fingerprint or not _ID.fullmatch(user):
-            return
-        old = self.users.get(fingerprint)
-        # Ambiguous identities must not become inferred user IDs.
-        if old and old[0] > time.monotonic() and old[1] != user:
-            user = ""
-        self.users[fingerprint] = (time.monotonic() + _GRANT_TTL, user)
-        self.users.move_to_end(fingerprint)
-        while len(self.users) > _MAX_GRANTS:
-            self.users.popitem(last=False)
-
-    def remembered_user(self, fingerprint):
-        entry = self.users.get(fingerprint)
-        if not entry or entry[0] <= time.monotonic():
-            self.users.pop(fingerprint, None)
-            return ""
-        return entry[1]
-
-    async def validate_user(self, client, req, auth_query, user):
-        if not _ID.fullmatch(user):
-            return False
-        result = await self.get_json(client, f"/Users/{user}", req, auth_query)
-        if not isinstance(result, dict) or str(result.get("Id") or "") != user:
-            return False
-        policy = result.get("Policy") or {}
-        return (isinstance(policy, dict) and not policy.get("IsDisabled")
-                and policy.get("EnableMediaPlayback") is not False)
-
     def grant(self, key, user, value):
         self.grants[key] = (time.monotonic() + _GRANT_TTL, user, value)
         self.grants.move_to_end(key)
@@ -301,18 +236,22 @@ class Gateway:
 
     async def optimize_info(self, client, req, response, item, body):
         fingerprint, auth_query = token_and_query(req)
-        hint = playback_user(req, body)
-        user = hint or self.remembered_user(fingerprint)
-        if hint is None or not fingerprint or not _ID.fullmatch(user) or not isinstance(response, dict):
-            fast_log("INFO_SKIP_IDENTITY")
+        user = query_value(req, "UserId")
+        if not user and body:
+            try:
+                obj = json.loads(body)
+                if isinstance(obj, dict):
+                    user = str(obj.get("UserId") or "")
+            except (ValueError, UnicodeError):
+                pass
+        if not fingerprint or not _ID.fullmatch(user) or not isinstance(response, dict):
             return False
-        if not await self.validate_user(client, req, auth_query, user):
-            fast_log("INFO_SKIP_USER")
-            return False
-        self.remember_user(fingerprint, user)
         changed = False
         for source in response.get("MediaSources") or []:
-            if not static_source(source):
+            if not isinstance(source, dict) or source.get("IsInfiniteStream") or source.get("RequiresOpening"):
+                continue
+            # Never force direct playback on a client that Emby declared incompatible.
+            if not (source.get("SupportsDirectPlay") or source.get("SupportsDirectStream")):
                 continue
             sid = str(source.get("Id") or "")
             if not _ID.fullmatch(sid) or str(source.get("ItemId") or item) != item:
@@ -335,85 +274,43 @@ class Gateway:
             keep.extend(auth_query)
             prefix = "/emby" if req.url.path.lower().startswith("/emby/") else ""
             self.grant((fingerprint, item, sid), user, value)
-            source["DirectStreamUrl"] = f"{prefix}/Videos/{item}/stream?" + urlencode([("MediaSourceId", sid), ("Static", "true"), ("UserId", user)] + keep)
+            source["DirectStreamUrl"] = f"{prefix}/Videos/{item}/stream?" + urlencode([("MediaSourceId", sid), ("Static", "true")] + keep)
             if scoped_enabled():
                 # Managed STRMs cannot be read directly by LAN clients.
                 # This is the same original byte stream, not a forced transcode.
                 source["SupportsDirectPlay"] = False
                 source["SupportsDirectStream"] = True
             changed = True
-        fast_log("INFO_READY" if changed else "INFO_SKIP_SOURCE")
         return changed
 
     async def stream_fast(self, client, req, item):
         if query_value(req, "Static").lower() != "true":
-            fast_log("FALLBACK_NONSTATIC")
-            return None
-        fingerprint, auth_query = token_and_query(req)
-        if not fingerprint:
-            fast_log("FALLBACK_AUTH_IDENTITY")
             return None
         sid = query_value(req, "MediaSourceId")
-        # A conflicting or duplicated media-source parameter is not absence.
-        sid_values = [v for k, v in req.query_params.multi_items() if k.lower() == "mediasourceid"]
-        if len(sid_values) > 1 or (sid_values and not _ID.fullmatch(sid)):
-            fast_log("FALLBACK_SOURCE_ID")
-            return None
+        fingerprint, auth_query = token_and_query(req)
         key = (fingerprint, item, sid)
-        grant = self.grants.get(key) if sid else None
-        if grant and grant[0] <= time.monotonic():
+        grant = self.grants.get(key) if fingerprint else None
+        if not grant:
+            return None
+        expiry, user, old = grant
+        if expiry <= time.monotonic():
             self.grants.pop(key, None)
-            grant = None
-        hinted_user = playback_user(req)
-        user = grant[1] if grant else (hinted_user or self.remembered_user(fingerprint))
-        if hinted_user is None or not _ID.fullmatch(user) or (hinted_user and hinted_user != user):
-            fast_log("FALLBACK_USER")
             return None
-        if not await self.validate_user(client, req, auth_query, user):
-            fast_log("FALLBACK_USER_DENIED")
-            return None
-        extra = [("UserId", user)]
-        if sid:
-            extra.append(("MediaSourceId", sid))
-        info = await self.get_json(client, f"/Items/{item}/PlaybackInfo", req, auth_query, extra)
-        if not isinstance(info, dict) or info.get("ErrorCode") not in (None, "", 0, "0"):
-            fast_log("FALLBACK_PLAYBACK_INFO")
-            return None
-        sources = info.get("MediaSources")
-        if not isinstance(sources, list) or any(not isinstance(s, dict) for s in sources):
-            fast_log("FALLBACK_PLAYBACK_INFO")
-            return None
-        if not sid:
-            # Only choose implicitly if there is exactly one source in Emby's
-            # authorized response, not just one source that happens to be playable.
-            if len(sources) != 1:
-                fast_log("FALLBACK_AMBIGUOUS_SOURCE")
-                return None
-            sid = str(sources[0].get("Id") or "")
-            if not _ID.fullmatch(sid):
-                fast_log("FALLBACK_SOURCE_ID")
-                return None
-            key = (fingerprint, item, sid)
-        matches = [s for s in sources if str(s.get("Id") or "") == sid]
-        if len(matches) != 1 or not static_source(matches[0]):
-            fast_log("FALLBACK_INCOMPATIBLE_SOURCE")
-            return None
+        # Revalidate the user's access and playback source on every fast-path request.
         current = await self.item_source(client, req, auth_query, user, item, sid)
-        if not current or not (source_matches(matches[0], current, lambda path: read_strm(self.root, path))
-                               if scoped_enabled() else matches[0].get("Path") == current):
-            fast_log("FALLBACK_SOURCE_UNVERIFIED")
-            return None
-        if grant and grant[2] != current:
+        if current != old:
             self.grants.pop(key, None)
-            fast_log("DENY_SOURCE_CHANGED")
             return Response(status_code=403)
-        self.remember_user(fingerprint, user)
-        self.grant(key, user, current)
-        fast_log("FAST_GRANT_HIT" if grant else "FAST_GRANT_RECOVERED")
+        info = await self.get_json(client, f"/Items/{item}/PlaybackInfo", req, auth_query,
+                                   (("UserId", user), ("MediaSourceId", sid)))
+        if not isinstance(info, dict) or not any(isinstance(s, dict) and str(s.get("Id")) == sid
+                and (source_matches(s, current, lambda path: read_strm(self.root, path))
+                     if scoped_enabled() else s.get("Path") == current)
+                and (s.get("SupportsDirectPlay") or s.get("SupportsDirectStream"))
+                and not s.get("IsInfiniteStream") and not s.get("RequiresOpening")
+                for s in info.get("MediaSources") or []):
+            return Response(status_code=403)
         target = self.local_url(current)
-        if not target:
-            fast_log("FALLBACK_LOCAL_REFERENCE")
-            return None
         headers = [(k, v) for k, v in req.headers.raw if k.lower() in {b"range", b"if-range", b"user-agent"}]
         header_auth = any(k.lower() in {b"authorization", b"cookie", b"x-emby-token",
             b"x-mediabrowser-token", b"x-emby-authorization", b"x-api-key",
@@ -441,10 +338,7 @@ class Gateway:
                 if scoped_enabled():
                     return Response("Private relay unavailable", status_code=502)
                 return None
-            fast_log("DIRECT_302")
             return Response(status_code=302, headers={"Location": location, "Cache-Control": "private, no-store", "Referrer-Policy": "no-referrer"})
-        fast_log(("RELAY_AUTH_HEADER" if header_auth else "RELAY_PROVIDER")
-                 if upstream.status_code in (200, 206) else "FAST_UPSTREAM_ERROR")
         allowed = {b"content-type", b"content-length", b"content-range", b"accept-ranges", b"etag", b"last-modified", b"content-encoding"}
         await client.aclose()
         return self.stream_response(local_client, upstream, req.method, allowed)
@@ -517,16 +411,6 @@ class Gateway:
                 try:
                     data = json.loads(raw)
                     changed = bool(info and await self.optimize_info(client, req, data, info.group(1), body))
-                    # Clients may omit UserId in PlaybackInfo after navigating
-                    # their user-specific library. Learn it only from a successful
-                    # authenticated user lookup, never from a naked path.
-                    user_route = _USER_ROUTE.fullmatch(req.url.path) if catalog and not info else None
-                    if user_route:
-                        fp, aq = token_and_query(req)
-                        user_id = user_route.group(1)
-                        if (fp and self.remembered_user(fp) != user_id
-                                and await self.validate_user(client, req, aq, user_id)):
-                            self.remember_user(fp, user_id)
                     if scoped_enabled():
                         with name_lookup(self.media_names_dir, include_size=True) as lookup:
                             changed = rewrite_metadata(data, origin=self.strm_origin, route=self.route,
