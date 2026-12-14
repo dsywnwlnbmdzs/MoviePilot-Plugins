@@ -12,7 +12,7 @@ import sys
 import tempfile
 import types
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 import httpx
 
@@ -130,11 +130,22 @@ async def run():
                 assert [s["Id"] for s in media] == ["source1", "source2"]
                 assert media[0]["Size"] == 68719476736
                 assert media[0]["SupportsDirectPlay"] is True
-                assert urlsplit(media[0]["Path"]).path == "/emby/videos/123/stream.mkv"
+                assert unquote(urlsplit(media[0]["Path"]).path.rsplit("/", 1)[-1]) == "115 - movie.mkv"
+                assert urlsplit(media[0]["Path"]).path.startswith("/emby/cs-media/123/")
+                assert not urlsplit(media[0]["Path"]).query and token not in media[0]["Path"]
+                assert urlsplit(media[0]["DirectStreamUrl"]).path == "/emby/videos/123/stream.mkv"
+                assert media[0]["Name"] == "115 | movie.mkv"
                 assert urlsplit(media[0]["Path"]).netloc == "media.example:8097"
                 assert "moviepilot:9527" not in str(media)
-                assert urlsplit(media[1]["Path"]).path == "/emby/videos/123/stream.mp4"
-                assert parse_qs(urlsplit(media[1]["Path"]).query)["MediaSourceId"] == ["source2"]
+                assert unquote(urlsplit(media[1]["Path"]).path.rsplit("/", 1)[-1]) == "夸克 - movie.mp4"
+                assert not urlsplit(media[1]["Path"]).query and token not in media[1]["Path"]
+                assert parse_qs(urlsplit(media[1]["DirectStreamUrl"]).query)["MediaSourceId"] == ["source2"]
+                assert media[1]["Size"] == 104857600
+                assert media[1]["Name"] == "夸克 | movie.mp4"
+                assert (await client.get(media[0]["Path"], params={"MediaSourceId": "source2"})).status_code == 400
+                assert (await client.get(media[0]["Path"], params={"api_key": "wrong"})).status_code == 403
+                assert (await client.get(media[0]["Path"].replace("movie.mkv", "wrong.mkv"))).status_code == 404
+                assert not resolver_calls
                 for method in ("HEAD", "GET", "GET"):
                     response = await client.request(method, media[0]["Path"], headers={"Range": "bytes=8589934592-8589935615"})
                     assert response.status_code == 302 and response.headers["location"] == "https://second.115cdn.com/movie.mkv?c=0"
@@ -146,7 +157,12 @@ async def run():
                 assert unauthorized.status_code == 403 and len(resolver_calls) == 2
                 item = await client.get("/emby/users/user1/items/123", params={"api_key": token, "Fields": "MediaSources"})
                 assert item.status_code == 200
-                urls = item.json()["ExternalUrls"]
+                catalog = item.json()
+                assert catalog["MediaSources"][0]["Name"] == "115 | movie.mkv"
+                assert catalog["MediaSources"][0]["Size"] == 68719476736
+                assert catalog["MediaSources"][0]["Path"] == media[0]["Path"]
+                assert catalog["MediaSources"][1]["Path"] == media[1]["Path"]
+                urls = catalog["ExternalUrls"]
                 assert {u["Name"].split(":", 1)[0] for u in urls} == set(players.ALL_EXTERNAL_PLAYER_KEYS)
                 assert len(urls) == 28
                 for entry in urls:
