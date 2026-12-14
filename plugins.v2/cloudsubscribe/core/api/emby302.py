@@ -25,7 +25,7 @@ from .strm_proxy import StrmProxyApi
 
 LOG = logging.getLogger("uvicorn.error")
 _ID = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
-_STREAM = re.compile(r"stream(?:\.(?:mp4|mkv|avi|mov|webm|m4v|mpeg|mpg|m2ts|ts|flac|mp3|aac|m4a|ogg|wav))?\Z", re.I)
+_STREAM = re.compile(r"(?:stream|original)(?:\.(?:mp4|mkv|avi|mov|webm|m4v|mpeg|mpg|m2ts|ts|iso|flac|mp3|aac|m4a|ogg|wav))?\Z", re.I)
 _AUTH_QUERY = {"api_key", "x-emby-token", "x-mediabrowser-token"}
 _MAX_JSON = 8 * 1024 * 1024
 
@@ -60,7 +60,9 @@ def sensitive_headers(request):
 
 
 def static_request(request, name):
-    if not _STREAM.fullmatch(name or ""):
+    path = request.url.path.lower().rstrip("/")
+    original_file = bool(re.fullmatch(r"/(?:emby/)?items/[a-z0-9_-]+/(?:file|download)", path))
+    if not (_STREAM.fullmatch(name or "") or original_file):
         return False
     values = query_values(request, "Static")
     if values:
@@ -78,16 +80,24 @@ def eligible(source, item_id):
             and _ID.fullmatch(str(source.get("Id") or ""))
             and str(source.get("ItemId") or item_id) == item_id
             and not any(source.get(k) for k in (
-                "IsInfiniteStream", "RequiresOpening", "RequiresClosing", "OpenToken", "LiveStreamId"))
-            and bool(source.get("SupportsDirectPlay") or source.get("SupportsDirectStream")))
+                "IsInfiniteStream", "RequiresOpening", "RequiresClosing", "OpenToken", "LiveStreamId")))
 
 
 def response_ok(data):
     return isinstance(data, dict) and data.get("ErrorCode") in (None, "", 0, "0") and isinstance(data.get("MediaSources"), list)
 
 
-def event(reason, code):
+def record(reason):
     LOG.warning("EMBY302=%s", reason)
+
+
+def fallback(reason):
+    record("FALLBACK_" + reason)
+    return None
+
+
+def event(reason, code):
+    record(reason)
     return Response(status_code=code, headers={"Cache-Control": "private, no-store",
                                                 "Referrer-Policy": "no-referrer"})
 
@@ -111,13 +121,16 @@ class ManagedPlayback:
         try:
             p = urlsplit(value)
             if (p.scheme not in {"http", "https"} or p.username is not None
-                    or p.password is not None or p.query or p.fragment
-                    or f"{p.scheme}://{p.netloc}" != self.origin):
+                    or p.password is not None or not p.hostname or p.query or p.fragment):
                 return None
             drive, _, _, _ = parse_path(self.route, p.path)
-            # Check the full MAC and the current connected account.
+            # Never request the URL in Path. Only the MAC-authenticated reference
+            # is passed to the local resolver, so a migrated STRM origin does not
+            # cause a silent fallback or allow an arbitrary outbound HTTP target.
             resolve_path(self.owner._scoped_strm_key, self.route, p.path,
                          self.owner._cloud_drive_registry)
+            if f"{p.scheme}://{p.netloc}" != self.origin:
+                record("SIGNED_ORIGIN_MIGRATION")
             return value, p.path, drive
         except (ScopeError, ValueError, TypeError):
             return None
@@ -130,9 +143,11 @@ class ManagedPlayback:
 
     async def prepare_info(self, request, data, item_id, body, upstream_direct_play):
         if not response_ok(data) or not _ID.fullmatch(item_id):
+            record("INFO_INVALID")
             return
         key = token(request)
         if not key:
+            record("INFO_NO_AUTH")
             return
         try:
             obj = json.loads(body) if body else {}
@@ -141,13 +156,16 @@ class ManagedPlayback:
         except (ValueError, UnicodeError):
             return
         settings = {k.lower(): v for k, v in obj.items()}
-        for name in ("isplayback", "enabledirectplay", "enabledirectstream"):
-            flags = query_values(request, name)
-            if (any(str(v).lower() in {"false", "0"} for v in flags)
-                    or str(settings.get(name, "")).lower() in {"false", "0"}):
-                if name == "isplayback":
-                    self.decorate(data)
-                return
+        def disabled(name):
+            return (any(str(v).lower() in {"false", "0"} for v in query_values(request, name))
+                    or str(settings.get(name, "")).lower() in {"false", "0"})
+        if disabled("isplayback"):
+            self.decorate(data)
+            return
+        if disabled("enabledirectplay") and disabled("enabledirectstream"):
+            record("INFO_EXPLICIT_TRANSCODE")
+            return
+        prepared = 0
         with name_lookup(self.owner.get_data_path(), include_size=True) as lookup:
             for source in data["MediaSources"]:
                 ref = self.reference(source)
@@ -160,7 +178,9 @@ class ManagedPlayback:
                         source["Name"] = ("115" if ref[2] == "115" else "夸克") + " | " + name
                     if media_size(size):
                         source["Size"] = size
-                # Keep real Emby transcode support for incompatible clients.
+                # Match DDSRem: a verified, finite signed STRM can be offered
+                # as direct play even if Emby's generic probe flags are false.
+                # The actual client must still support the source codec.
                 if not eligible(source, item_id):
                     continue
                 # Reuse upstream's original DirectPlay and relative stream URL
@@ -179,6 +199,8 @@ class ManagedPlayback:
                 pairs.append(("api_key", key))
                 source["DirectStreamUrl"] = p.path + "?" + urlencode(pairs)
                 source.pop("RequiredHttpHeaders", None)
+                prepared += 1
+        record("INFO_DIRECT_READY" if prepared else "INFO_NO_SIGNED_SOURCE")
 
     async def playback_info(self, request, item_id, sid, key):
         # Authenticate with the actual request's user token; no admin token,
@@ -208,11 +230,13 @@ class ManagedPlayback:
             return None
 
     async def redirect(self, request, item_id, name):
-        if not _ID.fullmatch(item_id) or not static_request(request, name):
-            return None
+        if not _ID.fullmatch(item_id):
+            return fallback("INVALID_ITEM")
+        if not static_request(request, name):
+            return fallback("NON_STATIC_ROUTE")
         key = token(request)
         if not key:
-            return None  # normal Emby auth, never resolve a cached source
+            return fallback("NO_AUTH_TOKEN")  # normal Emby auth; never resolve a cached source
         ids = query_values(request, "MediaSourceId")
         if len(ids) > 1 or (ids and not _ID.fullmatch(ids[0])):
             return event("INVALID_SOURCE", 400)
@@ -225,11 +249,13 @@ class ManagedPlayback:
             matches = [s for s in sources if isinstance(s, dict) and s.get("Id") == sid]
         else:
             matches = sources if len(sources) == 1 else []
-        if len(matches) != 1 or not eligible(matches[0], item_id):
-            return None
+        if len(matches) != 1:
+            return fallback("SOURCE_NOT_UNIQUE")
+        if not eligible(matches[0], item_id):
+            return fallback("LIVE_OR_UNSUPPORTED_SOURCE")
         ref = self.reference(matches[0])
         if not ref:
-            return None
+            return fallback("NO_SIGNED_SOURCE")
         if sensitive_headers(request) and not self.header_redirect:
             # The server cannot force a native player to discard custom auth
             # headers on a cross-host redirect. No hidden relay on this path.
@@ -245,7 +271,7 @@ class ManagedPlayback:
             location = result.headers.get("Location")
             validate_url(location, ref[2])
             # Never follow it or forward Emby credentials, query or cookies.
-            LOG.warning("EMBY302=DIRECT_302")
+            record("DIRECT_302")
             return Response(status_code=302, headers={
                 "Location": location, "Cache-Control": "private, no-store",
                 "Referrer-Policy": "no-referrer"})
