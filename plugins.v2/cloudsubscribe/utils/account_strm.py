@@ -149,3 +149,32 @@ def validate_origin(base, port):
         return f"{p.scheme}://{p.netloc}"
     except (ValueError, TypeError):
         raise ScopeError("Invalid scoped STRM listener origin") from None
+
+def playback_origin(base, listener_port=9527):
+    """Validate the client-visible STRM origin, independently of the listener.
+
+    HTTP without an explicit port keeps the native listener convention.
+    HTTPS without a port uses the normal HTTPS port (e.g. an external proxy).
+    No URL paths, query parameters, credentials or fragments are accepted.
+    """
+    try:
+        raw = str(base or "").strip().rstrip("/")
+        if not raw or "\\" in raw or any(ord(c) <= 32 or ord(c) >= 127 for c in raw):
+            raise ValueError()
+        p = urlsplit(raw)
+        if (p.scheme not in ("http", "https") or not p.hostname or p.username is not None
+                or p.password is not None or p.path or p.query or p.fragment
+                or "?" in raw or "#" in raw or "%" in p.netloc
+                or not 1 <= int(listener_port) <= 65535):
+            raise ValueError()
+        if p.port is not None and not 1 <= p.port <= 65535:
+            raise ValueError()
+        if not re.fullmatch(r"[a-zA-Z0-9.:-]+", p.hostname):
+            raise ValueError()
+        host = f"[{p.hostname}]" if ":" in p.hostname else p.hostname
+        port = p.port if p.port is not None else (int(listener_port) if p.scheme == "http" else 443)
+        suffix = "" if (p.scheme == "https" and port == 443) else f":{port}"
+        return f"{p.scheme}://{host}{suffix}"
+    except (ValueError, TypeError):
+        raise ScopeError("STRM 播放基础地址无效，请填写 HTTP(S) 域名或主机地址，不要包含路径") from None
+
