@@ -31,6 +31,7 @@ _ID = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
 _AUTH_QUERY = {"api_key", "x-emby-token", "x-mediabrowser-token"}
 _MAX_JSON = 8 * 1024 * 1024
 _CACHE_TTL = 90
+_SOURCE_TTL = 300
 _CACHE_MAX = 500
 
 
@@ -97,6 +98,7 @@ class ManagedPlayback:
         self.read_strm = read_strm
         self.transport = transport
         self.cache = OrderedDict()
+        self.sources = OrderedDict()
         self.pending = {}
         # Match ordinary Emby clients by default; strict deployments can opt out.
         self.header_redirect = os.getenv("CS_EMBY_TRUST_HEADER_REDIRECT", "1") == "1"
@@ -105,6 +107,72 @@ class ManagedPlayback:
         # Hash credentials; never log or persist the cache keys or URLs.
         return (sha256(key.encode()).digest(), item_id, sid,
                 request.headers.get("user-agent", ""))
+
+    @staticmethod
+    def source_key(key):
+        # Explicit source IDs identify the version regardless of the API/player
+        # User-Agent. Unspecified versions retain the original client scope.
+        return key[:3] + (("" if key[2] else key[3]),)
+
+    def prime_sources(self, request, key, item_id, settings, sources, prepared):
+        ids = query_values(request, "MediaSourceId")
+        body_id = settings.get("mediasourceid")
+        if body_id not in (None, ""):
+            ids.append(body_id)
+        if any(not isinstance(v, str) or not _ID.fullmatch(v) for v in ids) or len(set(ids)) > 1:
+            return
+        selected = ids[0] if ids else ""
+        counts = {}
+        for source in sources:
+            if isinstance(source, dict) and isinstance(source.get("Id"), str):
+                sid = source["Id"]
+                counts[sid] = counts.get(sid, 0) + 1
+        entries = {}
+        expires = monotonic() + _SOURCE_TTL
+        for sid, path, ref in prepared:
+            if counts.get(sid) != 1 or (selected and selected != sid):
+                continue
+            try:
+                entries[sid] = (expires, path, ref, self.provider_stamp(ref))
+            except (ScopeError, ValueError, TypeError):
+                continue
+        # Preserve Emby's ordered default selection; don't infer it from a
+        # response that was restricted to a particular MediaSourceId.
+        if not selected and prepared and prepared[0][0] in entries:
+            entries[""] = entries[prepared[0][0]]
+        prefix = self.cache_key(request, key, item_id, "")
+        def affected(k):
+            return k[:2] == prefix[:2] and (k[2] == selected if selected else bool(k[2]) or k[3] == prefix[3])
+        for k in list(self.sources):
+            if affected(k):
+                self.sources.pop(k, None)
+        # A newly authenticated response supersedes a changed/removed version.
+        for k, (_, _, ref, stamp) in list(self.cache.items()):
+            if affected(k):
+                entry = entries.get(k[2])
+                if not entry or entry[2:] != (ref, stamp):
+                    self.cache.pop(k, None)
+        for sid, entry in entries.items():
+            k = self.source_key(self.cache_key(request, key, item_id, sid))
+            self.sources[k] = entry
+            self.sources.move_to_end(k)
+        while len(self.sources) > _CACHE_MAX:
+            self.sources.popitem(last=False)
+
+    def cached_source(self, key):
+        k = self.source_key(key)
+        entry = self.sources.get(k)
+        if entry:
+            expires, path, ref, stamp = entry
+            try:
+                if (monotonic() < expires and self.reference({"Path": path}) == ref
+                        and self.provider_stamp(ref) == stamp):
+                    self.sources.move_to_end(k)
+                    return ref, expires
+            except (ScopeError, ValueError, TypeError):
+                pass
+            self.sources.pop(k, None)
+        return None
 
     def provider_stamp(self, ref):
         provider, _ = resolve_path(self.owner._scoped_strm_key, self.route,
@@ -127,8 +195,10 @@ class ManagedPlayback:
             self.cache.pop(key, None)
         return None
 
-    def remember_url(self, key, location, ref, stamp):
+    def remember_url(self, key, location, ref, stamp, source_expires=None):
         ttl = _CACHE_TTL
+        if source_expires is not None:
+            ttl = min(ttl, source_expires - monotonic())
         # Honor explicit provider URL expiry. Do not extend a signed URL's life.
         for k, v in parse_qsl(urlsplit(location).query):
             if k.lower() in {"t", "expires", "expire", "expiration"} and v.isdigit():
@@ -207,7 +277,7 @@ class ManagedPlayback:
         if disabled("isplayback"):
             self.decorate(data)
             return
-        prepared = 0
+        prepared = []
         with name_lookup(self.owner.get_data_path(), include_size=True) as lookup:
             for source in data["MediaSources"]:
                 ref = self.reference(source)
@@ -241,7 +311,8 @@ class ManagedPlayback:
                 pairs.append(("api_key", key))
                 source["DirectStreamUrl"] = p.path + "?" + urlencode(pairs)
                 source.pop("RequiredHttpHeaders", None)
-                prepared += 1
+                prepared.append((source["Id"], source["Path"], ref))
+        self.prime_sources(request, key, item_id, settings, data["MediaSources"], prepared)
         record("INFO_DIRECT_READY" if prepared else "INFO_NO_SIGNED_SOURCE")
 
     async def playback_info(self, request, item_id, sid, key):
@@ -319,28 +390,34 @@ class ManagedPlayback:
                 self.pending[cache_key] = (gate, count - 1)
 
     async def resolve(self, request, item_id, sid, key, cache_key):
-        started = monotonic()
-        data = await self.playback_info(request, item_id, sid, key)
-        LOG.warning("EMBY302_TIMING=PLAYBACKINFO_MS:%d", (monotonic()-started)*1000)
-        if not response_ok(data):
-            return event("EMBY_AUTH_OR_PLAYBACKINFO_FAILED", 403)
-        sources = data["MediaSources"]
-        if sid:
-            matches = [s for s in sources if isinstance(s, dict) and s.get("Id") == sid]
-            if len(matches) != 1:
-                return fallback("SOURCE_NOT_UNIQUE")
+        cached = self.cached_source(cache_key)
+        source_expires = None
+        if cached:
+            ref, source_expires = cached
+            record("SOURCE_CACHE_HIT")
         else:
-            matches = sources
-        # DDSRem uses the first playable source in Emby order when no source
-        # was specified. Keep signed account validation for every candidate.
-        ref = None
-        for source in matches:
-            if eligible(source, item_id):
-                ref = self.reference(source)
-                if ref:
-                    break
-        if not ref:
-            return fallback("NO_SIGNED_SOURCE")
+            started = monotonic()
+            data = await self.playback_info(request, item_id, sid, key)
+            LOG.warning("EMBY302_TIMING=PLAYBACKINFO_MS:%d", (monotonic()-started)*1000)
+            if not response_ok(data):
+                return event("EMBY_AUTH_OR_PLAYBACKINFO_FAILED", 403)
+            sources = data["MediaSources"]
+            if sid:
+                matches = [s for s in sources if isinstance(s, dict) and s.get("Id") == sid]
+                if len(matches) != 1:
+                    return fallback("SOURCE_NOT_UNIQUE")
+            else:
+                matches = sources
+            # DDSRem uses the first playable source in Emby order when no source
+            # was specified. Keep signed account validation for every candidate.
+            ref = None
+            for source in matches:
+                if eligible(source, item_id):
+                    ref = self.reference(source)
+                    if ref:
+                        break
+            if not ref:
+                return fallback("NO_SIGNED_SOURCE")
         try:
             stamp = self.provider_stamp(ref)
             started = monotonic()
@@ -357,7 +434,7 @@ class ManagedPlayback:
             # Invalidate an in-flight resolution if the account changed.
             if self.provider_stamp(ref) != stamp:
                 return event("ACCOUNT_CHANGED", 409)
-            self.remember_url(cache_key, location, ref, stamp)
+            self.remember_url(cache_key, location, ref, stamp, source_expires)
             return self.direct_response(location)
         except (DownloadPolicyError, ScopeError, ValueError, TypeError):
             return event("UNAPPROVED_REDIRECT", 502)
