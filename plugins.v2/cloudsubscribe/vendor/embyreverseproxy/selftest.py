@@ -108,6 +108,14 @@ async def run():
 
     with tempfile.TemporaryDirectory() as temp:
         view.save_names(temp, {s["Path"]: (s["Name"], s["Size"]) for s in sources})
+        # A later scan without size information must not discard the
+        # previously verified size. ISO aliases inherit an existing size.
+        view.save_names(temp, {sources[0]["Path"]: ("movie.mkv", None)})
+        alias = sources[0]["Path"] + ".iso"
+        view.save_names(temp, {alias: ("movie.iso", None)})
+        with view.name_lookup(temp, include_size=True) as lookup:
+            assert lookup(sources[0]["Path"]) == ("movie.mkv", 68719476736)
+            assert lookup(alias) == ("movie.iso", 68719476736)
         resolver = Resolver()
         owner = types.SimpleNamespace(_scoped_strm_key=key, _cloud_drive_registry=registry,
                                       _get_component=lambda cls: resolver, get_data_path=lambda: temp)

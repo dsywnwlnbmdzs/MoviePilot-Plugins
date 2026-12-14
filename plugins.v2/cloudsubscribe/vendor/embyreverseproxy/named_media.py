@@ -54,6 +54,8 @@ def named_path(secret, item_id, sid, token, filename):
     except (ValueError, TypeError):
         return None
     ticket = base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+    if not _TICKET.fullmatch(ticket):
+        return None
     return f"/emby/cs-media/{item_id}/{ticket}/{quote(filename, safe='')}"
 
 
