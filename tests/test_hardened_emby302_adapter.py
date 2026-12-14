@@ -1,11 +1,13 @@
 import asyncio
 import contextlib
+import copy
 import importlib.util
 import json
 import sys
 import types
 from pathlib import Path
 from unittest.mock import Mock
+from urllib.parse import urlsplit, parse_qs
 
 import httpx
 import pytest
@@ -259,7 +261,8 @@ def prime(obj, data, req=None, body=b'{}'):
     def force(data, item):
         for source in data['MediaSources']:
             source['DirectStreamUrl'] = f'/videos/{item}/stream?Static=true&MediaSourceId={source["Id"]}'
-    return obj.prepare_info(req or request(query='api_key=test-token'), data, '123', body, force)
+    # The server sends independent JSON objects on subsequent requests.
+    return obj.prepare_info(req or request(query='api_key=test-token'), copy.deepcopy(data), '123', body, force)
 
 
 def test_source_cache_skips_duplicate_playbackinfo(adapter, caplog):
@@ -474,3 +477,60 @@ def test_targeted_response_invalidates_default_but_preserves_other_explicit(adap
         assert obj.cached_url(other_key) == 'https://drive.quark.cn/test'
     asyncio.run(run())
     assert not calls
+
+
+@pytest.mark.parametrize('host,scheme', [('lan.example:8097','http'), ('warp.example:8097','http'), ('[2001:db8::1]:8097','http'), ('media.example','https')])
+def test_infuse_path_uses_connected_origin(adapter, host, scheme):
+    obj, api, calls, data = setup(adapter)
+    req = request(headers=((b'host', host.encode()), (b'x-forwarded-host', b'ignored.example')))
+    req.scope['scheme'] = scheme
+    def force(data, item):
+        for ms in data['MediaSources']:
+            ms['DirectStreamUrl'] = f'/videos/{item}/stream?Static=true&MediaSourceId={ms["Id"]}'
+    async def run():
+        await obj.prepare_info(req, data, '123', b'{}', force)
+        source = data['MediaSources'][0]
+        assert source['Path'] == scheme+'://'+host+source['DirectStreamUrl']
+        assert source['Protocol'] == 'Http'
+        assert source['IsRemote'] is True
+        assert 'moviepilot:9527' not in source['Path']
+        # Infuse requests the absolute Path. The signed original was cached
+        # before the DTO was rewritten, so no extra Emby round-trip is needed.
+        p = urlsplit(source['Path'])
+        media_req = request(p.path, p.query, headers=((b'host', host.encode()),))
+        assert (await obj.redirect(media_req, '123', 'stream')).status_code == 302
+    asyncio.run(run())
+    assert not calls
+    assert api.handle_request.call_args.kwargs['scoped_path'] == '/d/v1/115/test/signed/reference'
+
+
+def test_infuse_catalog_exact_version_paths(adapter):
+    obj, api, calls, data = setup(adapter, [source(), quark_source()])
+    data['Id'] = '123'
+    data['Path'] = data['MediaSources'][1]['Path']
+    req = request(headers=((b'host', b'warp.example:8097'),))
+    obj.decorate(data, request=req)
+    assert [s['Id'] for s in data['MediaSources']] == ['source1', 'other']
+    for ms in data['MediaSources']:
+        path = urlsplit(ms['Path'])
+        assert path.netloc == 'warp.example:8097'
+        assert parse_qs(path.query)['MediaSourceId'] == [ms['Id']]
+    assert data['Path'] == data['MediaSources'][1]['Path']
+    assert not obj.sources
+    assert not calls
+    api.handle_request.assert_not_called()
+
+
+def test_catalog_path_requires_authentication(adapter):
+    obj, api, calls, data = setup(adapter)
+    data['Id'] = '123'
+    obj.decorate(data, request=request(query='', headers=((b'host', b'warp.example:8097'),)))
+    # The metadata mask (mocked in this fixture) may hide the original Path,
+    # but unauthenticated requests must never receive a generated playback URL.
+    assert '/videos/123/stream?' not in data['MediaSources'][0]['Path']
+    assert not obj.sources
+
+
+def test_invalid_host_never_generates_absolute_path(adapter):
+    req = request(headers=((b'host', b'evil.example@other.example'),))
+    assert adapter.client_origin(req) is None
