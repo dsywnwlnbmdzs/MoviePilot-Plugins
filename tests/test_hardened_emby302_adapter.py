@@ -29,16 +29,19 @@ def adapter(monkeypatch):
     class DownloadPolicyError(ValueError):
         pass
     def parse_path(route, path):
-        if path != '/d/v1/115/test/signed/reference':
-            raise ScopeError()
-        return '115', 'test', 'signed', 'reference'
+        if path == '/d/v1/115/test/signed/reference':
+            return '115', 'test', 'signed', 'reference'
+        if path == '/d/v1/quark/test/second/reference':
+            return 'quark', 'test', 'second', 'reference'
+        raise ScopeError()
     def resolve_path(key, route, path, registry):
-        parse_path(route, path)
+        drive, _, file_id, _ = parse_path(route, path)
         if key != b'test':
             raise ScopeError()
-        return registry['115'], 'file'
+        return registry[drive], file_id
     def validate_url(url, drive):
-        if url != 'https://cdn.115.com/test' or drive != '115':
+        if (drive, url) not in {('115', 'https://cdn.115.com/test'),
+                                ('quark', 'https://drive.quark.cn/test')}:
             raise DownloadPolicyError()
     @contextlib.contextmanager
     def name_lookup(*args, **kwargs):
@@ -80,7 +83,8 @@ def setup(adapter, sources=None, status=200, location='https://cdn.115.com/test'
         return httpx.Response(status, json=data)
     api = Mock()
     api.handle_request.return_value = types.SimpleNamespace(status_code=resolver_status, headers={'Location': location})
-    owner = types.SimpleNamespace(_scoped_strm_key=b'test', _cloud_drive_registry={'115': types.SimpleNamespace(playback_scope='fixture')},
+    owner = types.SimpleNamespace(_scoped_strm_key=b'test', _cloud_drive_registry={'115': types.SimpleNamespace(playback_scope='fixture'),
+                                                                                      'quark': types.SimpleNamespace(playback_scope='quark-fixture')},
                                   _get_component=lambda cls: api, get_data_path=lambda: '/tmp')
     obj = adapter.ManagedPlayback(owner, 'http://emby:8096', 'd', '/strm', 'http://moviepilot:9527',
                                   lambda root, path: None, transport=httpx.MockTransport(handler))
@@ -139,10 +143,10 @@ def test_invalid_reference(adapter, sources):
     api.handle_request.assert_not_called()
 
 
-def test_multiple_sources_use_first_valid_reference_without_source_id(adapter):
+def test_multiple_sources_never_skip_emby_first_source(adapter):
     obj, api, calls, _ = setup(adapter, [source(Path='https://invalid.example/forged'), source(Id='other')])
-    assert asyncio.run(obj.redirect(request(query='api_key=test-token'), '123', 'stream')).status_code == 302
-    api.handle_request.assert_called_once()
+    assert asyncio.run(obj.redirect(request(query='api_key=test-token'), '123', 'stream')) is None
+    api.handle_request.assert_not_called()
 
 
 def test_explicit_source_id_never_falls_back_to_other_source(adapter):
@@ -369,3 +373,104 @@ def test_source_cache_duplicate_source_id_not_cached(adapter):
     obj, api, calls, data = setup(adapter, [source(), source()])
     asyncio.run(prime(obj, data))
     assert not obj.sources
+
+
+QUARK_PATH = '/d/v1/quark/test/second/reference'
+
+
+def quark_source():
+    return source(Id='other', Path='http://old-origin:9527'+QUARK_PATH)
+
+
+def enable_both_drives(api):
+    def resolve(*args, **kwargs):
+        location = ('https://drive.quark.cn/test' if kwargs['scoped_path'] == QUARK_PATH
+                    else 'https://cdn.115.com/test')
+        return types.SimpleNamespace(status_code=302, headers={'Location': location})
+    api.handle_request.side_effect = resolve
+
+
+@pytest.mark.parametrize('cached', [False, True])
+def test_explicit_second_disk_remains_emby_choice(adapter, cached):
+    obj, api, calls, data = setup(adapter, [source(), quark_source()])
+    enable_both_drives(api)
+    async def run():
+        if cached:
+            await prime(obj, data)
+        req = request(query='api_key=test-token&MediaSourceId=other')
+        response = await obj.redirect(req, '123', 'stream')
+        assert response.headers['location'] == 'https://drive.quark.cn/test'
+        assert [s['Id'] for s in data['MediaSources']] == ['source1', 'other']
+    asyncio.run(run())
+    assert len(calls) == (0 if cached else 1)
+    assert api.handle_request.call_args.kwargs['scoped_path'] == QUARK_PATH
+
+
+@pytest.mark.parametrize('cached', [False, True])
+def test_default_keeps_emby_order_not_preferred_disk(adapter, cached):
+    obj, api, calls, data = setup(adapter, [quark_source(), source()])
+    enable_both_drives(api)
+    async def run():
+        if cached:
+            await prime(obj, data)
+        response = await obj.redirect(request(query='api_key=test-token'), '123', 'stream')
+        assert response.headers['location'] == 'https://drive.quark.cn/test'
+    asyncio.run(run())
+    assert len(calls) == (0 if cached else 1)
+    assert api.handle_request.call_args.kwargs['scoped_path'] == QUARK_PATH
+
+
+def test_cache_does_not_choose_later_valid_version(adapter):
+    obj, api, calls, data = setup(adapter, [source(Path='https://invalid.example/forged'), quark_source()])
+    enable_both_drives(api)
+    async def run():
+        await prime(obj, data)
+        req = request(query='api_key=test-token')
+        assert obj.cached_source(obj.cache_key(req, 'test-token', '123', '')) is None
+        assert await obj.redirect(req, '123', 'stream') is None
+        api.handle_request.assert_not_called()
+        # An explicitly selected second version is still available.
+        response = await obj.redirect(request(query='api_key=test-token&MediaSourceId=other'), '123', 'stream')
+        assert response.headers['location'] == 'https://drive.quark.cn/test'
+    asyncio.run(run())
+    assert len(calls) == 1
+
+
+def test_default_duplicate_id_does_not_resolve(adapter):
+    obj, api, calls, _ = setup(adapter, [source(), source()])
+    assert asyncio.run(obj.redirect(request(query='api_key=test-token'), '123', 'stream')) is None
+    api.handle_request.assert_not_called()
+
+
+def test_full_response_reordering_invalidates_default_url(adapter):
+    obj, api, calls, data = setup(adapter, [source(), quark_source()])
+    enable_both_drives(api)
+    async def run():
+        await prime(obj, data)
+        req = request(query='api_key=test-token')
+        assert (await obj.redirect(req, '123', 'stream')).headers['location'] == 'https://cdn.115.com/test'
+        data['MediaSources'].reverse()
+        await prime(obj, data)
+        assert (await obj.redirect(req, '123', 'stream')).headers['location'] == 'https://drive.quark.cn/test'
+    asyncio.run(run())
+    assert not calls
+    assert api.handle_request.call_count == 2
+
+
+def test_targeted_response_invalidates_default_but_preserves_other_explicit(adapter):
+    obj, api, calls, data = setup(adapter, [source(), quark_source()])
+    enable_both_drives(api)
+    async def run():
+        await prime(obj, data)
+        default_req = request(query='api_key=test-token')
+        other_req = request(query='api_key=test-token&MediaSourceId=other')
+        assert (await obj.redirect(default_req, '123', 'stream')).status_code == 302
+        assert (await obj.redirect(other_req, '123', 'stream')).status_code == 302
+        await prime(obj, {'MediaSources': [source(Path='https://invalid.example/forged')]}, request())
+        default_key = obj.cache_key(default_req, 'test-token', '123', '')
+        other_key = obj.cache_key(other_req, 'test-token', '123', 'other')
+        assert obj.cached_url(default_key) is None
+        assert obj.cached_source(default_key) is None
+        assert obj.cached_url(other_key) == 'https://drive.quark.cn/test'
+    asyncio.run(run())
+    assert not calls
