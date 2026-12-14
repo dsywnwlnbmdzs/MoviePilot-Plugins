@@ -1112,8 +1112,9 @@ def create_app(
         if managed_playback is not None:
             await managed_playback.prepare_info(request, data, item_id, body,
                                                _apply_force_direct_play_to_media_sources)
-            return JSONResponse(content=data, status_code=200,
-                headers=_strip_response_validators(_resp_headers_from_httpx(resp)))
+            response_headers = _strip_response_validators(_resp_headers_from_httpx(resp))
+            response_headers["cache-control"] = "private, no-store"
+            return JSONResponse(content=data, status_code=200, headers=response_headers)
 
         mask_non_playback_paths = request.query_params.get(
             "IsPlayback", ""
@@ -1382,7 +1383,8 @@ def create_app(
         resp_headers = _strip_response_validators(resp_headers)
 
         if managed_playback is not None:
-            managed_playback.decorate(data)
+            managed_playback.decorate(data, request=request)
+            resp_headers["cache-control"] = "private, no-store"
         masked_count = _mask_media_source_paths(data, media_source_path_prefixes)
         if masked_count:
             logger.debug("已遮罩媒体源路径: count=%s", masked_count)
@@ -1601,7 +1603,7 @@ def create_app(
                     )
 
             if managed_playback is not None:
-                managed_playback.decorate(data)
+                managed_playback.decorate(data, request=request, item_id=item_id)
             if media_source_path_prefixes:
                 masked_count = _mask_media_source_paths(
                     data, media_source_path_prefixes
@@ -1617,6 +1619,8 @@ def create_app(
                     if k.lower() not in excluded
                 }
             )
+            if managed_playback is not None:
+                resp_headers["cache-control"] = "private, no-store"
             return JSONResponse(content=data, status_code=200, headers=resp_headers)
 
         for _items_path in (
@@ -1674,7 +1678,9 @@ def create_app(
         if (
             request.method == "GET"
             and (media_source_path_prefixes or managed_playback is not None)
-            and _requests_media_sources(request)
+            and (_requests_media_sources(request)
+                 or (managed_playback is not None and bool(re_search(
+                     r"^/(?:emby/)?items/[a-z0-9_-]+/?$", request.scope.get("path", "").lower()))))
         ):
             return await _proxy_media_sources_response(request)
         return await _reverse_proxy(request)
