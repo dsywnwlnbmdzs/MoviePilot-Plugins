@@ -152,6 +152,12 @@ class ConfigApi(OwnerDelegator):
             if not isinstance(payload, dict):
                 return {"success": False, "message": "配置数据格式错误"}
             UIConfig.normalize_config(payload)
+            from ..config import apply_local_media_defaults
+            from ...utils.account_strm import ScopeError
+            try:
+                payload = apply_local_media_defaults(payload)
+            except ScopeError as error:
+                return {"success": False, "message": str(error)}
             self._validate_search_proxy_config(payload)
             self._validate_cf_solver_config(payload)
             auto_subscribe_error = self._validate_auto_subscribe_config(payload)
