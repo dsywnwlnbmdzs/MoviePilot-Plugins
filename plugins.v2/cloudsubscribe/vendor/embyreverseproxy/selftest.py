@@ -153,8 +153,19 @@ async def run():
                     params = parse_qs(urlsplit(entry["Url"]).query)
                     decoded = players.decode_redirect_link(params["link"][0])
                     assert core.valid_external_link(app.state.external_link_key, params["link"][0], params["sig"][0], decoded)
-                    launch = await client.get(entry["Url"])
-                    assert launch.status_code == 302
+                    # AsyncClient constructs a next_request even when redirects
+                    # are disabled, which rejects opaque intent:/ddplay: URIs.
+                    # Exercise the real ASGI route without HTTP URL parsing
+                    # of the player's custom protocol, and verify its exact Location.
+                    from urllib.parse import quote
+                    async with httpx.ASGITransport(app=app) as transport:
+                        launch = await transport.handle_async_request(httpx.Request("GET", entry["Url"]))
+                        try:
+                            assert launch.status_code == 302
+                            assert launch.headers["location"] == quote(decoded, safe=":/%#?=@[]!                    launch = await client.get(entry["Url"])
+                    assert launch.status_code == 302'()*+,;")
+                        finally:
+                            await launch.aclose()
                 bad = await client.get("/redirect2external", params={"link": "aHR0cHM6Ly9leGFtcGxlLmNvbQ==", "sig": "0" * 64})
                 assert bad.status_code == 400
                 subtitle = await client.get("/emby/videos/123/source1/Subtitles/9/Stream.srt", params={"api_key": token})
