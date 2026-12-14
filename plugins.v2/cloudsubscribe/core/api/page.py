@@ -26,6 +26,7 @@ from ...search.types import (
 )
 from ...utils.cache import create_platform_ttl_cache
 from ...utils.strm import StrmGenerator
+from ...utils.account_strm import enabled as scoped_enabled, playback_origin
 
 
 def _display_catalog() -> dict:
@@ -360,6 +361,8 @@ class PageApi(OwnerDelegator):
             port = int(config.get("strm_proxy_port", 0) or 0)
         except (TypeError, ValueError):
             port = 0
+        if scoped_enabled():
+            return playback_origin(config.get("strm_base_url"), port), "{base_url}/{scoped_path}"
         template = str(
             config.get("strm_url_template") or StrmGenerator.DEFAULT_TEMPLATE
         )
@@ -385,6 +388,7 @@ class PageApi(OwnerDelegator):
             "base_url": base_url,
             "file_name": "示例剧集.S01E01.mkv",
             "file_path": "/电视剧/示例剧集 (2026)/Season 01/示例剧集.S01E01.mkv",
+            "scoped_path": "d/v1/115/<账号签名>/<文件标识>/<签名>",
         }
         for variable in self._strm_variables():
             values.setdefault(variable, f"<{variable}>")
