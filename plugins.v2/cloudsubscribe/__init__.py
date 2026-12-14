@@ -109,7 +109,7 @@ class CloudSubscribe(_PluginBase):
     # 插件图标
     plugin_icon = "https://raw.githubusercontent.com/odomu/MoviePilot-Plugins/main/icons/cloud.png"
     # 插件版本
-    plugin_version = "1.7.17"
+    plugin_version = "1.7.18"
     # 插件作者
     plugin_author = "odomu"
     # 作者主页
@@ -518,6 +518,7 @@ class CloudSubscribe(_PluginBase):
             "emby_mediainfo_enabled",
             "platform_media_sync_enabled",
             "platform_delete_linkage_enabled",
+            "scoped_strm_cleanup_enabled",
             "video_extensions",
             "subtitle_extensions",
         }
@@ -622,6 +623,7 @@ class CloudSubscribe(_PluginBase):
             "platform_download_policy", "block_platform_downloads",
             "takeover_platform_downloads",
             "p115_media_path", "quark_media_path", "cloud_drive",
+            "scoped_strm_scan_enabled", "scoped_strm_scan_cron", "scoped_strm_scan_on_start",
             "strm_proxy_enabled", "strm_generate_enabled", "local_resource_path",
             "auto_inbox_enabled", "auto_inbox_interval_minutes", "organize_after_transfer", "p115_transfer_path", "quark_transfer_path",
         }
@@ -949,8 +951,12 @@ class CloudSubscribe(_PluginBase):
     def run_scoped_strm_scan(self) -> dict:
         """Scan all explicitly configured cloud media roots without mutating the cloud."""
         from .core.cloud import CloudDriveCapability
-        from .utils.account_strm import enabled as scoped_enabled, DRIVE_NAMES, validate_origin
+        import hmac
+        import time
+        from .core.services.runtime import sync_lock
+        from .utils.account_strm import enabled as scoped_enabled, DRIVE_NAMES, validate_origin, binding
         from .utils.scoped_scan import scan_account
+        from .utils.scoped_reconcile import reconcile_local
         from .core.api.media_view import save_names
         from .utils.strm import StrmGenerator
 
@@ -960,13 +966,18 @@ class CloudSubscribe(_PluginBase):
         listener = getattr(self, "_strm_proxy_server", None)
         if stop_event is None or stop_event.is_set() or not listener or not listener.running:
             return {"status": "listener_unavailable", "drives": {}}
+        if not sync_lock.acquire(blocking=False):
+            return {"status": "busy", "drives": {}}
         if not self._scoped_scan_lock.acquire(blocking=False):
+            sync_lock.release()
             return {"status": "busy", "drives": {}}
         results = {}
         try:
             config = copy.deepcopy(self._applied_config or {})
             registry = self._cloud_drive_registry
             key = self._scoped_strm_key
+            manager = self._drive_manager
+            cleanup = config.get("scoped_strm_cleanup_enabled") is True
             if not config.get("strm_proxy_enabled") or not config.get("strm_generate_enabled", True):
                 return {"status": "disabled", "drives": {}}
             port = int(config.get("strm_proxy_port", 0) or 0)
@@ -994,7 +1005,7 @@ class CloudSubscribe(_PluginBase):
                     results[drive] = {"status": "missing_explicit_media_root"}
                     continue
 
-                def current(selected=provider):
+                def current(selected=provider, tag=provider.playback_binding):
                     try:
                         return (self._enabled and self._stop_event is stop_event
                                 and not stop_event.is_set()
@@ -1002,15 +1013,19 @@ class CloudSubscribe(_PluginBase):
                                 and self._cloud_drive_registry is registry
                                 and self._scoped_strm_key == key
                                 and registry.get(selected.key) is selected
+                                and selected.playback_binding == tag
                                 and self._applied_config == config)
                     except KeyError:
                         return False
 
                 try:
                     names = {}
+                    reader = provider.require(CloudDriveCapability.DIRECTORY_READ)
+                    reference = provider.require(CloudDriveCapability.PLAYBACK_REFERENCE)
+                    scan_started_ns = time.time_ns()
                     result = scan_account(
-                        reader=provider.require(CloudDriveCapability.DIRECTORY_READ),
-                        reference=provider.require(CloudDriveCapability.PLAYBACK_REFERENCE),
+                        reader=reader,
+                        reference=reference,
                         provider=provider, key=key, root=local_root, cloud_root=cloud_root,
                         origin=origin, route=route, extensions=extensions, still_current=current,
                         record_metadata=names.__setitem__,
@@ -1020,14 +1035,49 @@ class CloudSubscribe(_PluginBase):
                     except Exception as error:
                         logger.warning(f"STRM filename index update failed: {type(error).__name__}")
                     results[drive] = result.summary()
+                    if cleanup:
+                        report = {"status": "scan_incomplete", "quarantined": 0}
+                        if results[drive]["complete"]:
+                            report = {"status": "native_tasks_pending", "quarantined": 0}
+                            handler = self._sync_handler
+                            cross = self._cross_transfer_manager
+                            if (manager is not None and handler is not None
+                                    and not handler.get_pending_finalize_tasks()
+                                    and not (cross and cross.list(active_only=True))):
+                                with manager._registration_lock:
+                                    tag = provider.playback_binding
+
+                                    def verify_account():
+                                        try:
+                                            account = provider.require(CloudDriveCapability.ACCOUNT)
+                                            return (current() and self._drive_manager is manager
+                                                    and manager.registry is registry
+                                                    and hmac.compare_digest(binding(
+                                                        key, drive, account.get_playback_account_id()), tag)
+                                                    and current())
+                                        except Exception:
+                                            return False
+
+                                    report = reconcile_local(
+                                        reader=reader, reference=reference, provider=provider,
+                                        key=key, root=local_root, cloud_root=cloud_root,
+                                        root_identity=getattr(result, "_root_identity", None),
+                                        origin=origin, route=route, live_urls=names,
+                                        scan_started_ns=scan_started_ns, still_current=current,
+                                        verify_account=verify_account)
+                        results[drive]["cleanup"] = report
                     logger.info(f"分盘 STRM 扫描：{drive} {results[drive]}")
                 except Exception as error:
                     results[drive] = {"status": "failed", "error_type": type(error).__name__}
                     logger.warning(f"分盘 STRM 扫描失败：{drive} ({type(error).__name__})")
-            complete = bool(results) and all(value.get("complete") is True or value.get("status") == "not_connected"
-                                            for value in results.values())
+            complete = bool(results) and all(
+                (value.get("complete") is True and value.get("cleanup", {}).get("status", "unchanged")
+                 in {"unchanged", "quarantined"}) or value.get("status") == "not_connected"
+                for value in results.values())
             from .core.services.inbox import refresh_scanned_emby
-            refreshed = refresh_scanned_emby(self, any(value.get("created", 0) for value in results.values()))
+            refreshed = refresh_scanned_emby(self, any(
+                value.get("created", 0) or value.get("cleanup", {}).get("quarantined", 0)
+                for value in results.values()))
             return {"status": "complete" if complete and any(value.get("complete") for value in results.values())
                     else "partial", "drives": results, "emby_refresh": refreshed}
         except Exception as error:
@@ -1035,6 +1085,10 @@ class CloudSubscribe(_PluginBase):
             return {"status": "failed", "drives": results}
         finally:
             self._scoped_scan_lock.release()
+            try:
+                self._apply_pending_config()
+            finally:
+                sync_lock.release()
 
     def _sync_strm_proxy_server(self) -> None:
         """按配置启动/停止播放代理监听（端口 0 表示仅使用插件路由）。"""

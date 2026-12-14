@@ -505,6 +505,7 @@ class PageApi(OwnerDelegator):
             )
             if normalized_scope == "base":
                 from ..checkin_manager import get_checkin_schemas
+                from ...utils.account_strm import enabled as scoped_enabled
                 provider_map = {p.key: p for p in providers}
                 cloud_drives = []
                 for def_cls in DriverRegistry.get_definitions():
@@ -537,6 +538,7 @@ class PageApi(OwnerDelegator):
                     "data": {
                         **_display_catalog(),
                         "defaults": UIConfig.normalize_config(UIConfig.get_default_config()),
+                        "scoped_strm_enabled": scoped_enabled(),
                         "mediaservers": UIConfig.get_media_server_options(),
                         "checkin_schemas": get_checkin_schemas(),
                         "cloud_drives": cloud_drives,

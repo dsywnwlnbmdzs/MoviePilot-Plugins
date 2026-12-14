@@ -217,6 +217,8 @@ class UIConfig:
             "anime_pack_preferred": True,
             "offline_timeout": 30,
         }
+        from ..utils.scoped_reconcile import scan_defaults
+        config.update(scan_defaults())
         try:
             dynamic_defaults = cls.collect_definitions_defaults()
             for key, val in dynamic_defaults.items():

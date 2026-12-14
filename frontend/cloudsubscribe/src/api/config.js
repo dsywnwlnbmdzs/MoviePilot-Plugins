@@ -13,6 +13,11 @@ export function createConfigApi(client) {
     save(payload) {
       return client.post("config/save", payload)
     },
+    runScopedMaintenance(action) {
+      const endpoints = { scan: "strm/scan", inbox: "inbox/run" }
+      if (!Object.hasOwn(endpoints, action)) throw new Error("未知维护操作")
+      return client.post(endpoints[action], {}, { timeout: 0 })
+    },
     portCheck(port) {
       return client.get(`strm/port_check${buildQuery({ port })}`)
     },

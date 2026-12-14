@@ -62,8 +62,29 @@ class MoviePilotRegistration(OwnerDelegator):
     def get_page(self) -> Optional[List[dict]]:
         return None
 
+    def api_run_scoped_strm_scan(self) -> dict:
+        result = self.run_scoped_strm_scan()
+        return {"success": result.get("status") in {"complete", "partial"}, "data": result,
+                "message": "STRM 扫描结束" if result.get("status") == "complete" else "请检查扫描状态"}
+
+    def api_run_scoped_inbox(self) -> dict:
+        result = self.run_scoped_inbox_scan()
+        return {"success": result.get("status") == "complete", "data": result,
+                "message": "中转目录整理结束" if result.get("status") == "complete" else "请检查整理状态"}
+
     def get_api(self) -> List[Dict[str, Any]]:
+        from ...utils.account_strm import enabled as scoped_enabled
+        maintenance = []
+        if scoped_enabled():
+            from app.api.dependencies.auth import get_current_active_superuser
+            for path, endpoint, summary in (
+                    ("/strm/scan", self.api_run_scoped_strm_scan, "立即扫描并按已保存设置整理 STRM"),
+                    ("/inbox/run", self.api_run_scoped_inbox, "立即整理网盘中转目录")):
+                maintenance.append({"path": path, "endpoint": endpoint, "methods": ["POST"],
+                                    "auth": "bear", "summary": summary,
+                                    "dependencies": [Depends(get_current_active_superuser)]})
         return [
+            *maintenance,
             {
                 "path": "/auto_subscribe/run",
                 "endpoint": self.api_run_auto_subscribe,
@@ -640,8 +661,10 @@ class MoviePilotRegistration(OwnerDelegator):
                     "func": self.run_scoped_inbox_scan,
                     "kwargs": {},
                 })
-            cron = os.getenv("CS_STRM_SCAN_CRON", "").strip()
-            if cron:
+            from ...utils.scoped_reconcile import scan_policy
+            policy = scan_policy(self._applied_config or {})
+            cron = str(policy["scoped_strm_scan_cron"] or "").strip()
+            if policy["scoped_strm_scan_enabled"] is True and cron:
                 if self._cron_is_valid(cron):
                     services.append({
                         "id": "CloudSubscribe_ScopedStrmScan",
@@ -652,7 +675,7 @@ class MoviePilotRegistration(OwnerDelegator):
                     })
                 else:
                     logger.warning("分盘 STRM 扫描计划无效，未注册任务")
-            if os.getenv("CS_STRM_SCAN_ON_START", "") == "1":
+            if policy["scoped_strm_scan_on_start"] is True:
                 services.append({
                     "id": "CloudSubscribe_ScopedStrmInitialScan",
                     "name": "分盘 STRM 启动扫描",

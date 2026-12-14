@@ -119,6 +119,7 @@ def scan_account(*, reader, reference, provider, key, root, cloud_root, origin, 
     except Exception:
         result.read_failed += 1
         return result
+    result._root_identity = str(lookup.directory_id)
     queue = [(str(lookup.directory_id), ())]
     seen = set()
     while queue:

@@ -152,6 +152,11 @@ class ConfigApi(OwnerDelegator):
             if not isinstance(payload, dict):
                 return {"success": False, "message": "配置数据格式错误"}
             UIConfig.normalize_config(payload)
+            from ...utils.scoped_reconcile import scan_policy
+            policy = scan_policy(payload)
+            if policy["scoped_strm_scan_enabled"] is True and not self._cron_is_valid(
+                    str(policy["scoped_strm_scan_cron"] or "").strip()):
+                return {"success": False, "message": "STRM 定时扫描 Cron 表达式无效"}
             self._validate_search_proxy_config(payload)
             self._validate_cf_solver_config(payload)
             auto_subscribe_error = self._validate_auto_subscribe_config(payload)
