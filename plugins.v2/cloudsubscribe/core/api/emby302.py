@@ -108,7 +108,8 @@ class ManagedPlayback:
         self.root, self.origin = Path(root), origin
         self.read_strm = read_strm
         self.transport = transport
-        self.header_redirect = os.getenv("CS_EMBY_TRUST_HEADER_REDIRECT", "0") == "1"
+        # Match ordinary Emby clients by default; strict deployments can opt out.
+        self.header_redirect = os.getenv("CS_EMBY_TRUST_HEADER_REDIRECT", "1") == "1"
 
     @staticmethod
     def log_native_route():
