@@ -1518,7 +1518,7 @@ def create_app(
             _patch_plugin_js
         )
 
-    if _player_keys or media_source_path_prefixes:
+    if _player_keys or media_source_path_prefixes or managed_playback is not None:
 
         async def _items_external_player_handler(
             request: Request, user_id: str, item_id: str
@@ -1600,6 +1600,8 @@ def create_app(
                         item_id,
                     )
 
+            if managed_playback is not None:
+                managed_playback.decorate(data)
             if media_source_path_prefixes:
                 masked_count = _mask_media_source_paths(
                     data, media_source_path_prefixes
