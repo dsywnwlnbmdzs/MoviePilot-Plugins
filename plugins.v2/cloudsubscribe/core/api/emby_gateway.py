@@ -290,7 +290,8 @@ class Gateway:
         if not isinstance(result, dict) or str(result.get("Id") or "") != user:
             return False
         policy = result.get("Policy") or {}
-        return isinstance(policy, dict) and not policy.get("IsDisabled")
+        return (isinstance(policy, dict) and not policy.get("IsDisabled")
+                and policy.get("EnableMediaPlayback") is not False)
 
     def grant(self, key, user, value):
         self.grants[key] = (time.monotonic() + _GRANT_TTL, user, value)
@@ -375,7 +376,7 @@ class Gateway:
         if sid:
             extra.append(("MediaSourceId", sid))
         info = await self.get_json(client, f"/Items/{item}/PlaybackInfo", req, auth_query, extra)
-        if not isinstance(info, dict):
+        if not isinstance(info, dict) or info.get("ErrorCode") not in (None, "", 0, "0"):
             fast_log("FALLBACK_PLAYBACK_INFO")
             return None
         sources = info.get("MediaSources")
@@ -523,7 +524,8 @@ class Gateway:
                     if user_route:
                         fp, aq = token_and_query(req)
                         user_id = user_route.group(1)
-                        if fp and await self.validate_user(client, req, aq, user_id):
+                        if (fp and self.remembered_user(fp) != user_id
+                                and await self.validate_user(client, req, aq, user_id)):
                             self.remember_user(fp, user_id)
                     if scoped_enabled():
                         with name_lookup(self.media_names_dir, include_size=True) as lookup:
