@@ -243,6 +243,7 @@ class Organizer:
         self.index = defaultdict(list)
         self.occupied = set()
         self.directory_names = {}
+        self.vacated_dirs = set()
         self.max_entries = max_entries
         self.stats = {"planned": 0, "renamed": 0, "unrecognized": 0, "sidecars": 0,
                       "shared_metadata": 0, "shared_pending": 0, "conflicts": 0,
@@ -570,6 +571,10 @@ class Organizer:
                                        recognized=recognized, record_metadata=record_metadata, record_name=record_name)
                         continue
                     self.stats["renamed"] += 1
+                    if old[:-1] != target[:-1]:
+                        for depth in range(3, len(old)):
+                            if old[:depth] != target[:depth]:
+                                self.vacated_dirs.add(old[:depth])
                     self.occupied.update((*target[:-1], b) for _, b in companions)
                     shared[old[:-1]].add(target[:-1])
                     moved_sources[old[:-1]].add(old)

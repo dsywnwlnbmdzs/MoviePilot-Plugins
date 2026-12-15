@@ -279,3 +279,77 @@ def test_uncertain_file_identity_does_not_authorize_deletion(tmp_path):
     report = run(tmp_path, reader=reader, delete_confirmed=True)
     assert report['status'] == 'cloud_unconfirmed' and old.exists()
     assert reader.listed == ['root']
+
+
+def test_delete_stale_strm_prunes_nested_directories_bottom_up(tmp_path):
+    stale, _ = write(tmp_path, '电视剧/动漫/遮天/Season 1/E01.strm', 'gone')
+    category = tmp_path / 'Drive-115/电视剧'
+    reader, events = Reader(), []
+    report = run(tmp_path, reader=reader, delete_confirmed=True,
+                 file_event=lambda kind, path: events.append((kind, path[-1])))
+    assert report['deleted'] == 1 and report['directories_removed'] == 3
+    assert events == [('deleted', 'E01.strm'), ('directory_removed', 'Season 1'),
+                      ('directory_removed', '遮天'), ('directory_removed', '动漫')]
+    assert not stale.exists() and not (category / '动漫').exists() and category.is_dir()
+    assert reader.listed == ['root']
+
+
+def test_old_empty_directories_only_and_live_cloud_directory(tmp_path):
+    root = tmp_path / 'Drive-115'
+    old = root / '电影/历史遗留/空目录'
+    current = root / '电影/仍在网盘'
+    hidden = root / '电影/.cache/未使用'
+    other = tmp_path / 'Drive-Quark/电影/未连接'
+    for folder in (old, current, hidden, other):
+        folder.mkdir(parents=True)
+    reader = Reader({'root': [NS(name='电影', id='film', is_directory=True)],
+                     'film': [NS(name='仍在网盘', id='present', is_directory=True)]})
+    report = run(tmp_path, reader=reader, delete_confirmed=True)
+    assert report['status'] == 'deleted' and report['deleted'] == 0
+    assert report['directories_removed'] == 2 and not old.parent.exists()
+    assert current.exists() and hidden.exists() and other.exists()
+    assert reader.listed == ['root', 'film', 'present']
+    assert run(tmp_path, reader=reader, delete_confirmed=True)['directories_removed'] == 0
+
+
+def test_directory_prune_preserves_unrelated_files_and_symlinks(tmp_path):
+    root = tmp_path / 'Drive-115/电影'
+    for name in ('movie.nfo', 'cover.jpg', 'subtitle.srt', '.hidden', 'manual.strm'):
+        folder = root / name
+        folder.mkdir(parents=True)
+        (folder / name).write_text('keep')
+        write(tmp_path, f'电影/{name}/old.strm', 'old')
+    outside = tmp_path / 'external/child'
+    outside.mkdir(parents=True)
+    (root / 'link').symlink_to(outside.parent, target_is_directory=True)
+    report = run(tmp_path, delete_confirmed=True)
+    assert report['deleted'] == 5 and report['directories_removed'] == 0
+    assert outside.exists() and (root / 'link').is_symlink()
+    assert all((folder / folder.name).read_text() == 'keep'
+               for folder in root.iterdir() if not folder.is_symlink())
+
+
+def test_directory_prune_requires_verified_unchanged_snapshot(tmp_path):
+    folder = tmp_path / 'Drive-115/电视剧/old'
+    folder.mkdir(parents=True)
+    for opts in (dict(verify_account=lambda: False), dict(still_current=lambda: False),
+                 dict(reader=Reader({'/media/TV': None})), dict(cleanup_baseline=None)):
+        assert run(tmp_path, delete_confirmed=True, **opts)['directories_removed'] == 0
+        assert folder.exists()
+    before = baseline(tmp_path)
+    folder.rename(folder.with_name('renamed'))
+    folder.mkdir()
+    assert run(tmp_path, cleanup_baseline=before, delete_confirmed=True)['directories_removed'] == 0
+    assert folder.exists() and folder.with_name('renamed').exists()
+
+
+def test_naming_prunes_only_directories_vacated_by_this_job(tmp_path):
+    stale, _ = write(tmp_path, '电影/别的作品/old.strm', 'old')
+    empty = tmp_path / 'Drive-115/电影/历史遗留'
+    moved = tmp_path / 'Drive-115/电影/已迁移'
+    empty.mkdir()
+    moved.mkdir()
+    report = run(tmp_path, delete_confirmed=True, directories_only=True,
+                 moved_dirs={('Drive-115', '电影', '已迁移')})
+    assert report['directories_removed'] == 1 and report['deleted'] == 0
+    assert not moved.exists() and stale.exists() and empty.exists()

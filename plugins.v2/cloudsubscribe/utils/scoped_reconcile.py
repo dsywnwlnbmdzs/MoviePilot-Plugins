@@ -1,11 +1,13 @@
 """Conservative local-only reconciliation of account-signed STRM files."""
 from __future__ import annotations
 
+import errno
 import hashlib
 import hmac
 import os
 import secrets
 import stat
+from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from urllib.parse import urlsplit
 
@@ -85,9 +87,18 @@ def _snapshot_token(snapshot):
     return snapshot[0], hashlib.sha256(snapshot[1]).digest()
 
 
+@dataclass
+class CleanupBaseline:
+    files: dict = field(default_factory=dict)
+    directories: dict = field(default_factory=dict)
+
+    def __bool__(self):
+        return bool(self.files or self.directories)
+
+
 def capture_cleanup_baseline(*, root, provider, key, origin, route, still_current,
                              max_entries=MAX_LOCAL_ENTRIES):
-    """Record signed STRMs that already exist BEFORE cloud scanning.
+    """Record signed STRMs and directory identities before cloud scanning.
 
     The filesystem's mtime/ctime can lag the wall clock or have coarse precision.
     Absence from this bounded snapshot, any changed fingerprint or content,
@@ -105,7 +116,7 @@ def capture_cleanup_baseline(*, root, provider, key, origin, route, still_curren
         except FileNotFoundError:
             return {}
         os.close(fd)
-        baseline = {}
+        baseline = CleanupBaseline()
         entries = 0
         for path, directories, files, fd in os.fwalk(
                 drive_name, topdown=True, onerror=_raise_walk_error,
@@ -117,6 +128,10 @@ def capture_cleanup_baseline(*, root, provider, key, origin, route, still_curren
             if entries > max_entries or len(relative) > 65:
                 return None
             directories[:] = [name for name in directories if safe_name(name)]
+            # Never prune the drive root, first-level categories or hidden trees.
+            if len(relative) >= 3 and not any(part.startswith('.') for part in relative):
+                st = os.fstat(fd)
+                baseline.directories[relative] = (st.st_dev, st.st_ino)
             for name in files:
                 if not still_current():
                     return None
@@ -125,7 +140,7 @@ def capture_cleanup_baseline(*, root, provider, key, origin, route, still_curren
                 snapshot = _read(fd, name)
                 playback_id = _signed_id(snapshot[1], key, origin, route, drive, tag) if snapshot else None
                 if playback_id:
-                    baseline[(relative, name)] = (_snapshot_token(snapshot), playback_id)
+                    baseline.files[(relative, name)] = (_snapshot_token(snapshot), playback_id)
         return baseline if still_current() else None
     except (OSError, ValueError, TypeError):
         return None
@@ -134,12 +149,41 @@ def capture_cleanup_baseline(*, root, provider, key, origin, route, still_curren
             os.close(rootfd)
 
 
+def _prune_empty(rootfd, candidates, still_current, file_event, report):
+    """Only remove pre-existing, unchanged directories that are empty at rmdir."""
+    for parts, identity in sorted(candidates.items(), key=lambda pair: -len(pair[0])):
+        if not still_current():
+            report['status'] = 'cancelled'
+            return
+        try:
+            parent = _directory(rootfd, parts[:-1])
+            try:
+                st = os.stat(parts[-1], dir_fd=parent, follow_symlinks=False)
+                if not stat.S_ISDIR(st.st_mode) or (st.st_dev, st.st_ino) != identity:
+                    continue
+                # The kernel checks for new children atomically. No recursive
+                # removal, including for subtitles, artwork or hidden files.
+                os.rmdir(parts[-1], dir_fd=parent)
+                report['directories_removed'] += 1
+                if file_event:
+                    file_event('directory_removed', parts)
+            finally:
+                os.close(parent)
+        except OSError as exc:
+            if exc.errno not in (errno.ENOENT, errno.ENOTEMPTY, errno.EEXIST,
+                                 errno.ENOTDIR, errno.ELOOP, errno.EBUSY):
+                report['status'] = 'local_error'
+                return
+
+
 def reconcile_local(*, reference, provider, key, root, cloud_root, root_identity,
                     origin, route, still_current, verify_account, inventory=None,
                     cleanup_baseline=None, scan_started_ns=None, delete_confirmed=False, file_event=None,
+                    moved_dirs=(), directories_only=False,
                     max_entries=MAX_LOCAL_ENTRIES, max_quarantine=MAX_QUARANTINE):
     """Process only unmatched baseline entries; never list a remote directory."""
-    report = {'status': 'unchanged', 'candidates': 0, 'deleted': 0, 'quarantined': 0, 'skipped': 0}
+    report = {'status': 'unchanged', 'candidates': 0, 'deleted': 0, 'quarantined': 0,
+              'directories_removed': 0, 'skipped': 0}
     drive, tag = provider.key, provider.playback_binding
     source = PurePosixPath(cloud_root)
     if (drive not in DRIVE_NAMES or not root_identity or not Path(root).is_absolute()
@@ -162,21 +206,32 @@ def reconcile_local(*, reference, provider, key, root, cloud_root, root_identity
             or inventory.scope != (drive, tag, str(source), str(root_identity))):
         report['status'] = 'cloud_unconfirmed'
         return report
-    if len(cleanup_baseline) > max_entries:
+    if len(cleanup_baseline.files) + len(cleanup_baseline.directories) > max_entries:
         report['status'] = 'local_limit'
         return report
     rootfd = os.open(Path(root), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     drive_name = DRIVE_NAMES[drive]
     ready = []
     try:
-        for playback_id, paths in inventory.remaining.items():
+        # A normalized title can legitimately replace a still-present raw
+        # cloud directory. Only prune such a path after a verified move.
+        folders = {}
+        if delete_confirmed is True:
+            for parts, identity in cleanup_baseline.directories.items():
+                if (len(parts) < 3 or parts[0] != drive_name
+                        or any(not safe_name(p) or p.startswith('.') for p in parts)):
+                    continue
+                if parts in moved_dirs or (not directories_only and parts[1:] not in inventory.directories):
+                    folders[parts] = identity
+        unmatched = {} if directories_only else inventory.remaining
+        for playback_id, paths in unmatched.items():
             for (relative, name), before in paths.items():
                 if not still_current():
                     report['status'] = 'cancelled'
                     return report
                 if (not relative or relative[0] != drive_name or not safe_name(name)
                         or not name.lower().endswith('.strm')
-                        or cleanup_baseline.get((relative, name)) != (before, playback_id)
+                        or cleanup_baseline.files.get((relative, name)) != (before, playback_id)
                         or (relative[1:], Path(name).stem.casefold()) in inventory.stems
                         or (not delete_confirmed and len((name + '.removed').encode('utf-8')) > 255)):
                     report['skipped'] += 1
@@ -199,7 +254,7 @@ def reconcile_local(*, reference, provider, key, root, cloud_root, root_identity
                     report['status'] = 'cleanup_limit'
                     return report
                 ready.append((relative, name, snapshot))
-        if not ready:
+        if not ready and not folders:
             return report
         if not still_current() or not verify_account():
             report['status'] = 'account_unverified'
@@ -228,7 +283,8 @@ def reconcile_local(*, reference, provider, key, root, cloud_root, root_identity
                 except OSError:
                     report['status'] = 'local_error'
                     return report
-            if report['deleted']:
+            _prune_empty(rootfd, folders, still_current, file_event, report)
+            if report['status'] == 'unchanged' and (report['deleted'] or report['directories_removed']):
                 report['status'] = 'deleted'
             return report
         # A new random private batch directory makes the rename non-overwriting.

@@ -1100,6 +1100,7 @@ class CloudSubscribe(_PluginBase):
             key = self._scoped_strm_key
             manager = self._drive_manager
             cleanup = naming_mode == "normal" and config.get("scoped_strm_cleanup_enabled") is True
+            prune_moves = naming_mode == "apply" and config.get("scoped_strm_cleanup_enabled") is True
             smart = config.get("strm_smart_naming_enabled") is True
             if naming_mode != "normal" and not smart:
                 return finish({"status": "disabled", "drives": {}})
@@ -1183,12 +1184,12 @@ class CloudSubscribe(_PluginBase):
                                           file_event=tracker.file)
                     # Capture the eligible local files before the cloud scan,
                     # not after it. A missing/incomplete baseline disables cleanup.
-                    if cleanup:
+                    if cleanup or prune_moves:
                         publish(phase, f"{drive}：记录清理前的本地 STRM", force=True)
                     cleanup_baseline = capture_cleanup_baseline(
                         root=local_root, provider=provider, key=key, origin=origin,
                         route=route, still_current=current,
-                    ) if cleanup else None
+                    ) if cleanup or prune_moves else None
                     publish(phase, f"{drive}：开始读取网盘目录", force=True)
                     result = scan_account(
                         reader=reader, reference=reference,
@@ -1212,7 +1213,7 @@ class CloudSubscribe(_PluginBase):
                             logger.warning(f"STRM 集数索引保存失败：{type(error).__name__}")
                     elif inventory is not None:
                         results[drive]["subscription_index"] = "scan_required"
-                    if cleanup:
+                    if cleanup or (prune_moves and organizer.vacated_dirs):
                         publish(phase + 2, f"{drive}：比对本地 STRM 与本轮网盘清单", force=True)
                         report = {"status": "scan_incomplete", "quarantined": 0}
                         if result.cloud_complete and not (result.cancelled or result.limited or result.read_failed
@@ -1244,6 +1245,7 @@ class CloudSubscribe(_PluginBase):
                                         inventory=getattr(result, "_cleanup_inventory", None),
                                         origin=origin, route=route,
                                         delete_confirmed=True, file_event=tracker.file,
+                                        moved_dirs=organizer.vacated_dirs, directories_only=prune_moves,
                                         cleanup_baseline=cleanup_baseline, still_current=current,
                                         verify_account=verify_account)
                         results[drive]["cleanup"] = report
@@ -1294,6 +1296,7 @@ class CloudSubscribe(_PluginBase):
                          refresh_scanned_emby(self, any(value.get("created", 0) or value.get("updated", 0)
                                                        or (value.get("naming") or {}).get("renamed", 0)
                                                        or value.get("iso_legacy_removed", 0)
+                                                       or value.get("cleanup", {}).get("directories_removed", 0)
                                                        or value.get("cleanup", {}).get("deleted", 0)
                                                        or value.get("cleanup", {}).get("quarantined", 0)
                                                        for value in results.values())))

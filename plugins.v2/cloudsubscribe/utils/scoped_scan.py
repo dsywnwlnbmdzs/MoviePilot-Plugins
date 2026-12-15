@@ -179,9 +179,10 @@ class CleanupInventory:
         self.scope = (provider.key, provider.playback_binding, str(source), str(root_id))
         self.remaining = {}
         self.stems = set()
+        self.directories = set()
         self.complete = False
         self.verified = True
-        for path, (token, playback_id) in baseline.items():
+        for path, (token, playback_id) in baseline.files.items():
             self.remaining.setdefault(playback_id, {})[path] = token
 
     def observe(self, relative, name, playback_id):
@@ -246,6 +247,8 @@ def scan_account(*, reader, reference, provider, key, root, cloud_root, origin, 
             result.invalid += 1
             continue
         seen.add(directory_id)
+        if inventory is not None:
+            inventory.directories.add(relative)
         result.directories += 1
         report()
         try:

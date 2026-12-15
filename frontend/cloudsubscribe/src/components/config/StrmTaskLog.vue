@@ -67,7 +67,8 @@
         <div v-if="item.iso_legacy_removed">已删除 {{ item.iso_legacy_removed }} 个旧版 ISO 链接，保留 .iso.strm</div>
         <div v-if="item.cleanup">
           <span v-if="item.cleanup.quarantined">已隔离 {{ item.cleanup.quarantined }} 个失效 STRM</span>
-          <span v-else>已删除 {{ item.cleanup.deleted || 0 }} 个失效 STRM</span>
+          <span v-else-if="!naming">已删除 {{ item.cleanup.deleted || 0 }} 个失效 STRM</span>
+          <span v-if="item.cleanup.directories_removed != null">{{ naming ? '' : ' · ' }}已清理 {{ item.cleanup.directories_removed }} 个空目录</span>
           <span v-if="!['deleted', 'quarantined'].includes(item.cleanup.status)"> · {{ label(item.cleanup.status) }}</span>
         </div>
         <div v-if="item.subscription_index">{{ label(item.subscription_index) }} · 已索引 {{ item.inventory_count || 0 }} 个媒体</div>
@@ -104,7 +105,7 @@ const title = computed(() => preview.value ? "整理预览日志" : naming.value
 const actions = {
   found: "读取", created: "新增", unchanged: "保留", updated: "更新",
   moved: "已迁移", deleted: "已删除", conflict: "冲突", invalid: "无效",
-  iso: "已移除旧链接", plan_move: "拟迁移", plan_create: "拟新增",
+  directory_removed: "清理空目录", iso: "已移除旧链接", plan_move: "拟迁移", plan_create: "拟新增",
 }
 function eventTone(kind) {
   if (["deleted", "conflict", "invalid"].includes(kind)) return "text-warning"
