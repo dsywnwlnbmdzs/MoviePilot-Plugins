@@ -158,8 +158,15 @@ def write_new(root, directories, name, content, *, update_origin=False, legacy_n
 
 def scan_account(*, reader, reference, provider, key, root, cloud_root, origin, route,
                  extensions, still_current, max_entries=100000, max_directories=10000, max_depth=64,
-                 record_name=None, record_metadata=None, organizer=None):
+                 record_name=None, record_metadata=None, organizer=None, progress_callback=None):
     result = ScanResult()
+
+    def report():
+        if progress_callback:
+            try:
+                progress_callback(result.summary())
+            except Exception:
+                pass
     root = Path(root)
     account = account_root(root, provider.key, provider.playback_binding)
     account_parts = account.relative_to(root).parts
@@ -183,6 +190,7 @@ def scan_account(*, reader, reference, provider, key, root, cloud_root, origin, 
     except Exception:
         result.read_failed += 1
         return result
+    result._root_identity = str(lookup.directory_id)
     queue = [(str(lookup.directory_id), ())]
     seen = set()
     while queue:
@@ -198,6 +206,7 @@ def scan_account(*, reader, reference, provider, key, root, cloud_root, origin, 
             continue
         seen.add(directory_id)
         result.directories += 1
+        report()
         try:
             listing = reader.list_directory(directory_id)
             if not listing.checked:
@@ -214,6 +223,8 @@ def scan_account(*, reader, reference, provider, key, root, cloud_root, origin, 
                 result.limited = True
                 return result
             result.entries += 1
+            if result.entries % 50 == 0:
+                report()
             if not safe_name(item.name):
                 result.invalid += 1
                 continue
@@ -254,4 +265,5 @@ def scan_account(*, reader, reference, provider, key, root, cloud_root, origin, 
             result.cancelled = True
         else:
             organizer.finish(result, still_current, record_metadata, record_name)
+    report()
     return result
