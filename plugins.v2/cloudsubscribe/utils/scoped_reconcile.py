@@ -1,6 +1,7 @@
 """Conservative local-only reconciliation of account-signed STRM files."""
 from __future__ import annotations
 
+import hashlib
 import hmac
 import os
 import secrets
@@ -80,6 +81,58 @@ def _raise_walk_error(error):
     raise error
 
 
+def _snapshot_token(snapshot):
+    return snapshot[0], hashlib.sha256(snapshot[1]).digest()
+
+
+def capture_cleanup_baseline(*, root, provider, key, origin, route, still_current,
+                             max_entries=MAX_LOCAL_ENTRIES):
+    """Record signed STRMs that already exist BEFORE cloud scanning.
+
+    The filesystem's mtime/ctime can lag the wall clock or have coarse precision.
+    Absence from this bounded snapshot, any changed fingerprint or content,
+    and incomplete enumeration all fail closed. No cloud calls or local writes.
+    """
+    drive, tag = provider.key, provider.playback_binding
+    if drive not in DRIVE_NAMES or not Path(root).is_absolute() or not still_current():
+        return None
+    rootfd = None
+    try:
+        rootfd = os.open(Path(root), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        drive_name = DRIVE_NAMES[drive]
+        try:
+            fd = _directory(rootfd, (drive_name,))
+        except FileNotFoundError:
+            return {}
+        os.close(fd)
+        baseline = {}
+        entries = 0
+        for path, directories, files, fd in os.fwalk(
+                drive_name, topdown=True, onerror=_raise_walk_error,
+                follow_symlinks=False, dir_fd=rootfd):
+            if not still_current():
+                return None
+            entries += len(directories) + len(files) + 1
+            relative = Path(path).parts
+            if entries > max_entries or len(relative) > 65:
+                return None
+            directories[:] = [name for name in directories if safe_name(name)]
+            for name in files:
+                if not still_current():
+                    return None
+                if not safe_name(name) or Path(name).suffix.lower() != '.strm':
+                    continue
+                snapshot = _read(fd, name)
+                if snapshot is not None and _signed_id(snapshot[1], key, origin, route, drive, tag):
+                    baseline[(relative, name)] = _snapshot_token(snapshot)
+        return baseline if still_current() else None
+    except (OSError, ValueError, TypeError):
+        return None
+    finally:
+        if rootfd is not None:
+            os.close(rootfd)
+
+
 def _recheck_candidate_ids(reader, reference, root_identity, candidate_ids, still_current):
     """A renamed local directory is not a cloud path. Recheck the entire root."""
     queue = [(str(root_identity), 0)]
@@ -116,7 +169,8 @@ def _recheck_candidate_ids(reader, reference, root_identity, candidate_ids, stil
 
 
 def reconcile_local(*, reader, reference, provider, key, root, cloud_root, root_identity,
-                    origin, route, live_urls, scan_started_ns, still_current, verify_account,
+                    origin, route, live_urls, still_current, verify_account,
+                    cleanup_baseline=None, scan_started_ns=None,
                     max_entries=MAX_LOCAL_ENTRIES, max_quarantine=MAX_QUARANTINE):
     """Only call after a complete add-only scan. Recheck cloud parent and account.
 
@@ -134,6 +188,13 @@ def reconcile_local(*, reader, reference, provider, key, root, cloud_root, root_
         return report
     if not still_current() or not verify_account():
         report['status'] = 'account_unverified'
+        return report
+    # The legacy scan_started_ns argument is accepted for compatibility only.
+    # A clock comparison alone never establishes that a STRM predates the scan.
+    if cleanup_baseline is None:
+        report['status'] = 'baseline_unavailable'
+        return report
+    if not cleanup_baseline:
         return report
     rootfd = os.open(Path(root), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     candidates = []
@@ -163,8 +224,9 @@ def reconcile_local(*, reader, reference, provider, key, root, cloud_root, root_
                 if len((name + '.removed').encode('utf-8')) > 255:
                     report['skipped'] += 1
                     continue
-                snapshot = _read(fd, name)
-                if snapshot is None or snapshot[0][3] > scan_started_ns or snapshot[0][4] > scan_started_ns:
+                before = cleanup_baseline.get((relative, name))
+                snapshot = _read(fd, name) if before is not None else None
+                if snapshot is None or _snapshot_token(snapshot) != before:
                     report['skipped'] += 1
                     continue
                 playback_id = _signed_id(snapshot[1], key, origin, route, drive, tag)

@@ -1024,7 +1024,7 @@ class CloudSubscribe(_PluginBase):
         import time
         from .utils.account_strm import enabled as scoped_enabled, DRIVE_NAMES, playback_origin, binding
         from .utils.scoped_scan import scan_account
-        from .utils.scoped_reconcile import reconcile_local
+        from .utils.scoped_reconcile import capture_cleanup_baseline, reconcile_local
         from .utils.scan_lifecycle import ScanProgress
         from .utils.smart_strm import Organizer
         from .core.services.strm_naming import Recognizer
@@ -1163,6 +1163,12 @@ class CloudSubscribe(_PluginBase):
                             self._strm_naming_job.update({"drive": drive, "phase": "inventory", "done": 0, "total": 0})
                     organizer = Organizer(local_root, provider, key, route, recognize=recognizer,
                                           mode=naming_mode, cloud_root=cloud_root, progress=progress)
+                    # Capture the eligible local files before the cloud scan,
+                    # not after it. A missing/incomplete baseline disables cleanup.
+                    cleanup_baseline = capture_cleanup_baseline(
+                        root=local_root, provider=provider, key=key, origin=origin,
+                        route=route, still_current=current,
+                    ) if cleanup else None
                     result = scan_account(
                         reader=reader, reference=reference,
                         provider=provider, key=key, root=local_root, cloud_root=cloud_root,
@@ -1211,7 +1217,7 @@ class CloudSubscribe(_PluginBase):
                                         key=key, root=local_root, cloud_root=cloud_root,
                                         root_identity=getattr(result, "_root_identity", None),
                                         origin=origin, route=route, live_urls=names,
-                                        scan_started_ns=scan_started_ns, still_current=current,
+                                        cleanup_baseline=cleanup_baseline, still_current=current,
                                         verify_account=verify_account)
                         results[drive]["cleanup"] = report
                     log_summary = {k: v for k, v in results[drive].items() if k != "naming"}

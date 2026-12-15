@@ -45,14 +45,23 @@ class Reader:
         return NS(checked=True, files=self.parents.get(directory_id, []))
 
 
+def baseline(root, p=None, **kwargs):
+    args = dict(root=root, provider=p or provider(), key=KEY, origin=ORIGIN,
+                route='d', still_current=lambda: True)
+    args.update(kwargs)
+    return reconcile.capture_cleanup_baseline(**args)
+
+
 def run(root, reader=None, p=None, **kwargs):
     p = p or provider()
     ref = NS(proxy_identifier='pickcode' if p.key == '115' else 'file_id')
     ref.reference_values = lambda item: {ref.proxy_identifier: item.id}
     args = dict(reader=reader or Reader(), reference=ref, provider=p, key=KEY,
                 root=root, cloud_root='/media', root_identity='root', origin=ORIGIN,
-                route='d', live_urls=set(), scan_started_ns=time.time_ns(),
+                route='d', live_urls=set(),
                 still_current=lambda: True, verify_account=lambda: True)
+    if 'cleanup_baseline' not in kwargs:
+        args['cleanup_baseline'] = baseline(root, p)
     args.update(kwargs)
     return reconcile.reconcile_local(**args)
 
@@ -98,13 +107,44 @@ def test_unverified_and_foreign_signatures(tmp_path):
 
 
 def test_new_file_and_symlink_preserved(tmp_path):
-    before = time.time_ns()
+    old, _ = write(tmp_path, 'TV/Old.strm', 'old')
+    before = baseline(tmp_path)
+    assert before
     fresh, _ = write(tmp_path, 'TV/E01.strm', 'new')
+    # Simulate timestamps that do not establish creation order, independent
+    # of host kernel tick, mount type or scheduling.
+    os.utime(fresh, ns=(1, 1))
     outside = tmp_path / 'outside.strm'; outside.write_text(fresh.read_text())
     link = fresh.with_name('link.strm'); link.symlink_to(outside)
     (fresh.parent / 'external').symlink_to(tmp_path, target_is_directory=True)
-    assert run(tmp_path, scan_started_ns=before)['quarantined'] == 0
+    report = run(tmp_path, cleanup_baseline=before,
+                 scan_started_ns=time.time_ns() + 10**9)
+    assert report['quarantined'] == 1 and not old.exists()
     assert fresh.exists() and link.is_symlink() and outside.exists()
+
+
+def test_recreated_and_modified_files_preserved(tmp_path):
+    a, _ = write(tmp_path, 'TV/A.strm', 'a')
+    b, _ = write(tmp_path, 'TV/B.strm', 'b')
+    c, _ = write(tmp_path, 'TV/C.strm', 'c')
+    before = baseline(tmp_path)
+    # Change bytes and replace another file at the same path before cleanup.
+    write(tmp_path, 'TV/A.strm', 'different')
+    replacement, _ = write(tmp_path, 'TV/Replacement.strm', 'b')
+    os.replace(replacement, b)
+    report = run(tmp_path, cleanup_baseline=before)
+    assert report['quarantined'] == 1 and not c.exists()
+    assert a.exists() and b.exists()
+
+
+def test_missing_or_incomplete_baseline_never_quarantines(tmp_path):
+    dead, _ = write(tmp_path, 'TV/Old.strm', 'dead')
+    assert baseline(tmp_path, max_entries=0) is None
+    assert baseline(tmp_path, still_current=lambda: False) is None
+    assert run(tmp_path, cleanup_baseline=None)['status'] == 'baseline_unavailable'
+    assert dead.exists()
+    assert run(tmp_path, cleanup_baseline={})['quarantined'] == 0
+    assert dead.exists()
 
 
 def test_large_batch_cancel_and_changed_snapshot(tmp_path):
