@@ -170,9 +170,34 @@ def write_new(root, directories, name, content, *, update_origin=False, legacy_n
         os.close(fd)
 
 
+class CleanupInventory:
+    """Match the pre-scan signed local pointers during the sole cloud traversal.
+
+    Never serialize this private per-run state into the public scan report.
+    """
+    def __init__(self, baseline, provider, source, root_id):
+        self.scope = (provider.key, provider.playback_binding, str(source), str(root_id))
+        self.remaining = {}
+        self.stems = set()
+        self.complete = False
+        self.verified = True
+        for path, (token, playback_id) in baseline.items():
+            self.remaining.setdefault(playback_id, {})[path] = token
+
+    def observe(self, relative, name, playback_id):
+        if not playback_id:
+            self.verified = False
+            return
+        # Protect moved items, renamed items and all aliases even if local
+        # reconciliation subsequently encounters a conflict.
+        self.remaining.pop(str(playback_id), None)
+        self.stems.add((relative, Path(name).stem.casefold()))
+
+
 def scan_account(*, reader, reference, provider, key, root, cloud_root, origin, route,
                  extensions, still_current, max_entries=100000, max_directories=10000, max_depth=64,
-                 record_name=None, record_metadata=None, organizer=None, progress_callback=None):
+                 record_name=None, record_metadata=None, organizer=None, progress_callback=None,
+                 cleanup_baseline=None):
     result = ScanResult()
 
     def report():
@@ -205,6 +230,8 @@ def scan_account(*, reader, reference, provider, key, root, cloud_root, origin, 
         result.read_failed += 1
         return result
     result._root_identity = str(lookup.directory_id)
+    inventory = (CleanupInventory(cleanup_baseline, provider, source, result._root_identity)
+                 if cleanup_baseline else None)
     queue = [(str(lookup.directory_id), ())]
     seen = set()
     while queue:
@@ -248,14 +275,27 @@ def scan_account(*, reader, reference, provider, key, root, cloud_root, origin, 
                 else:
                     queue.append((str(item.id), (*relative, item.name)))
                 continue
-            if Path(item.name).suffix.lower() not in allowed:
+            suffix = Path(item.name).suffix.lower()
+            if suffix not in allowed and inventory is None:
+                continue
+            try:
+                playback_id = reference.reference_values(item).get(reference.proxy_identifier)
+            except Exception:
+                # Unidentified non-media must only inhibit cleanup, not live writes.
+                if inventory is not None:
+                    inventory.verified = False
+                if suffix in allowed:
+                    result.invalid += 1
+                continue
+            if inventory is not None:
+                inventory.observe(relative, item.name, playback_id)
+            if suffix not in allowed:
                 continue
             result.files += 1
             try:
-                values = reference.reference_values(item)
-                iso = Path(item.name).suffix.lower() == ".iso"
+                iso = suffix == ".iso"
                 path = sign_path(key, route, provider.key, provider.playback_binding,
-                                 str(values.get(reference.proxy_identifier) or ""), iso=iso)
+                                 str(playback_id or ""), iso=iso)
                 # Follow Infuse's documented optical-disc naming convention.
                 legacy_name = Path(item.name).stem + ".strm"
                 output_name = Path(item.name).stem + ".iso.strm" if iso else legacy_name
@@ -280,6 +320,9 @@ def scan_account(*, reader, reference, provider, key, root, cloud_root, origin, 
         else:
             # Local naming collisions do not invalidate a verified remote listing.
             result.cloud_complete = True
+            if inventory is not None and inventory.verified:
+                inventory.complete = True
+                result._cleanup_inventory = inventory
             organizer.finish(result, still_current, record_metadata, record_name, sync_paths=True)
     report()
     return result

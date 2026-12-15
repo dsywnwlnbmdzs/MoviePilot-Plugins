@@ -78,8 +78,8 @@ class MoviePilotRegistration(OwnerDelegator):
     def get_api(self) -> List[Dict[str, Any]]:
         from ...utils.account_strm import enabled as scoped_enabled
         maintenance = []
+        from app.api.dependencies.auth import get_current_active_superuser
         if scoped_enabled():
-            from app.api.dependencies.auth import get_current_active_superuser
             maintenance.append({"path": "/strm/status", "endpoint": self.api_get_scoped_scan_status,
                                 "methods": ["GET"], "auth": "bear", "summary": "查询 STRM 扫描状态",
                                 "dependencies": [Depends(get_current_active_superuser)]})
@@ -120,6 +120,7 @@ class MoviePilotRegistration(OwnerDelegator):
             },
             {
                 "path": "/strm/naming/status",
+                "dependencies": [Depends(get_current_active_superuser)],
                 "endpoint": self.api_strm_naming_status,
                 "methods": ["GET"],
                 "auth": "bear",
@@ -127,6 +128,7 @@ class MoviePilotRegistration(OwnerDelegator):
             },
             {
                 "path": "/strm/naming/start",
+                "dependencies": [Depends(get_current_active_superuser)],
                 "endpoint": self.api_strm_naming_start,
                 "methods": ["POST"],
                 "auth": "bear",

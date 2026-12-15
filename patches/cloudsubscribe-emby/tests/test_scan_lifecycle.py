@@ -56,3 +56,16 @@ def test_scan_log_is_bounded_throttled_and_snapshot_safe():
     assert len(p.events) == 150 and p.dropped == 11
     assert first[0]['text'] == 'start' and p.events[0]['text'] == '10'
     assert p.events[-1]['text'] == '159' and p.events[-1]['at'] > 0
+
+
+def test_file_events_are_bounded_and_separate_from_dashboard_counts():
+    dashboard = []
+    p = m.ScanProgress(lambda **item: dashboard.append(item))
+    p.emit(10, 'aggregate', record=False)
+    for i in range(151):
+        p.file('found', ('Drive-115', '电影', f'{i}.mkv'))
+    p.file('plan_move', ('Drive-115', '原名.strm'), ('Drive-115', '新名.strm'))
+    assert len(p.events) == 150 and p.dropped == 2
+    assert p.events[-1]['text'] == 'Drive-115/原名.strm'
+    assert p.events[-1]['target'] == 'Drive-115/新名.strm'
+    assert dashboard == [{'value': 10, 'text': 'aggregate'}]

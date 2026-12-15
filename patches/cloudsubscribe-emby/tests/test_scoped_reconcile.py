@@ -7,6 +7,7 @@ from isolated_package import load_module
 
 account = load_module('utils.account_strm')
 reconcile = load_module('utils.scoped_reconcile')
+scan = load_module('utils.scoped_scan')
 KEY = b'x' * 32
 ORIGIN = 'http://moviepilot:9527'
 
@@ -29,6 +30,7 @@ class Reader:
         self.parents = parents or {}
         self.root_id = root_id
         self.refreshed = False
+        self.listed = []
 
     def refresh_directories(self):
         self.refreshed = True
@@ -42,7 +44,14 @@ class Reader:
         return NS(checked=self.parents[path] is not None, directory_id=path)
 
     def list_directory(self, directory_id):
-        return NS(checked=True, files=self.parents.get(directory_id, []))
+        self.listed.append(directory_id)
+        files = self.parents.get(directory_id, [])
+        if files is None:
+            return NS(checked=False, files=[])
+        if directory_id == 'root':
+            files = list(files) + [NS(name=k.split('/')[-1], id=k, is_directory=True)
+                                   for k in self.parents if k.startswith('/media/')]
+        return NS(checked=True, files=files)
 
 
 def baseline(root, p=None, **kwargs):
@@ -56,12 +65,22 @@ def run(root, reader=None, p=None, **kwargs):
     p = p or provider()
     ref = NS(proxy_identifier='pickcode' if p.key == '115' else 'file_id')
     ref.reference_values = lambda item: {ref.proxy_identifier: item.id}
-    args = dict(reader=reader or Reader(), reference=ref, provider=p, key=KEY,
-                root=root, cloud_root='/media', root_identity='root', origin=ORIGIN,
-                route='d', live_urls=set(),
+    reader = reader or Reader()
+    before = kwargs.pop('cleanup_baseline') if 'cleanup_baseline' in kwargs else baseline(root, p)
+    # Feed the real scanner a synthetic cloud tree. Collect identifiers but
+    # skip local writes so these tests isolate the cleanup phase.
+    source = NS(add=lambda *a: None, finish=lambda *a, **kw: None)
+    for url in kwargs.pop('live_urls', ()):
+        fid = reconcile._signed_id(url.encode(), KEY, ORIGIN, 'd', p.key, p.playback_binding)
+        reader.parents.setdefault('root', []).append(NS(name='live.mkv', id=fid, is_directory=False))
+    result = scan.scan_account(reader=reader, reference=ref, provider=p, key=KEY, root=root,
+        cloud_root='/media', origin=ORIGIN, route='d', extensions=['.iso', '.mkv', '.mp4'],
+        still_current=kwargs.get('still_current', lambda: True), organizer=source,
+        cleanup_baseline=before)
+    args = dict(reference=ref, provider=p, key=KEY, root=root, cloud_root='/media',
+                root_identity='root', origin=ORIGIN, route='d', cleanup_baseline=before,
+                inventory=getattr(result, '_cleanup_inventory', None),
                 still_current=lambda: True, verify_account=lambda: True)
-    if 'cleanup_baseline' not in kwargs:
-        args['cleanup_baseline'] = baseline(root, p)
     args.update(kwargs)
     return reconcile.reconcile_local(**args)
 
@@ -86,7 +105,7 @@ def test_uncertain_cloud_never_changes_local(tmp_path):
         assert dead.exists()
 
 
-def test_live_file_appears_in_recheck(tmp_path):
+def test_live_file_in_single_inventory(tmp_path):
     dead, _ = write(tmp_path, 'TV/E01.strm', 'deleted')
     reader = Reader({'/media/TV': [NS(name='Renamed.mkv', id='deleted', is_directory=False)]})
     assert run(tmp_path, reader=reader)['quarantined'] == 0
@@ -189,7 +208,7 @@ def test_smart_named_local_directory_not_used_as_cloud_identity(tmp_path):
     assert report['quarantined'] == 0 and live.exists()
 
 
-def test_second_root_inventory_failure_never_quarantines(tmp_path):
+def test_incomplete_inventory_never_quarantines(tmp_path):
     dead, _ = write(tmp_path, '电影/Dead.strm', 'dead')
     class Incomplete(Reader):
         def list_directory(self, directory_id):
@@ -236,3 +255,27 @@ def test_delete_does_not_remove_reappeared_or_unverified_files(tmp_path):
             return NS(checked=False, files=[])
     assert not run(tmp_path, reader=Offline(), delete_confirmed=True)['deleted']
     assert old.exists()
+
+
+def test_cleanup_uses_exactly_one_walk_with_live_moved_and_deleted_items(tmp_path):
+    events = []
+    stale, _ = write(tmp_path, '电影/title.strm', 'xyz')
+    moved, _ = write(tmp_path, '旧位置/old.strm', 'moved')
+    hidden, _ = write(tmp_path, '旧位置/changed.strm', 'ext')
+    reader = Reader({'root': [NS(name='新位置', id='dir', is_directory=True)],
+                     'dir': [NS(name='new.iso', id='moved', is_directory=False),
+                             NS(name='extension.bin', id='ext', is_directory=False)]})
+    result = run(tmp_path, reader=reader, delete_confirmed=True,
+                 file_event=lambda kind, parts: events.append((kind, parts)))
+    assert result['deleted'] == 1 and not stale.exists()
+    assert moved.exists() and hidden.exists()
+    assert reader.listed == ['root', 'dir']
+    assert events == [('deleted', ('Drive-115', '电影', 'title.strm'))]
+
+
+def test_uncertain_file_identity_does_not_authorize_deletion(tmp_path):
+    old, _ = write(tmp_path, 'old.strm', 'abc')
+    reader = Reader({'root': [NS(name='unknown.bin', id=None, is_directory=False)]})
+    report = run(tmp_path, reader=reader, delete_confirmed=True)
+    assert report['status'] == 'cloud_unconfirmed' and old.exists()
+    assert reader.listed == ['root']

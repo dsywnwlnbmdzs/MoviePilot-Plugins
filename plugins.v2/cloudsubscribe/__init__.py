@@ -963,8 +963,12 @@ class CloudSubscribe(_PluginBase):
         return run_inbox(self)
 
     def api_strm_naming_status(self) -> dict:
+        import time
         with self._strm_naming_job_lock:
-            return {"success": True, "data": copy.deepcopy(self._strm_naming_job or {"status": "idle"})}
+            job = copy.deepcopy(self._strm_naming_job or {"status": "idle"})
+        if job.get("status") == "running" and job.get("started_at"):
+            job["elapsed_ms"] = max(0, int((time.time() - job["started_at"]) * 1000))
+        return {"success": True, "data": job}
 
     def api_strm_naming_start(self, action: str = "preview") -> dict:
         """Authenticated, explicit inventory preview or local-only reconciliation."""
@@ -1058,21 +1062,25 @@ class CloudSubscribe(_PluginBase):
             return {drive: {k: v for k, v in value.items() if k != "naming"}
                     for drive, value in results.items()}
 
-        def publish(value, text, *, force=False):
-            tracker.emit(value, text, force=force)
+        def publish(value, text, *, force=False, record=True, current_file=None):
+            tracker.emit(value, text, force=force, record=record)
+            snapshot = {
+                "status": "running", "started_at": started,
+                "elapsed_ms": int((time.time() - started) * 1000),
+                "progress": value, "message": text, "drives": status_drives(),
+                "events": tracker.events, "dropped": tracker.dropped, "current_file": current_file,
+            }
             if naming_mode == "normal":
-                self._scoped_scan_runtime = {
-                    "status": "running", "started_at": started,
-                    "elapsed_ms": int((time.time() - started) * 1000),
-                    "progress": value, "message": text, "drives": status_drives(),
-                    "events": tracker.events, "dropped": tracker.dropped,
-                }
+                self._scoped_scan_runtime = snapshot
+            else:
+                with self._strm_naming_job_lock:
+                    self._strm_naming_job.update(snapshot)
 
         def finish(result):
             result = dict(result, started_at=started, finished_at=time.time(),
-                          elapsed_ms=int((time.time() - started) * 1000))
+                          elapsed_ms=int((time.time() - started) * 1000),
+                          events=tracker.events, dropped=tracker.dropped)
             if naming_mode == "normal":
-                result.update(events=tracker.events, dropped=tracker.dropped)
                 public = dict(result, drives=status_drives())
                 self._scoped_scan_runtime = copy.deepcopy(public)
                 try:
@@ -1083,7 +1091,8 @@ class CloudSubscribe(_PluginBase):
             return result
 
         try:
-            publish(1, "准备分盘扫描", force=True)
+            publish(1, {"normal": "准备分盘扫描", "preview": "准备预览存量整理", "apply": "准备执行存量整理"}[naming_mode],
+                    force=True)
             config = copy.deepcopy(self._applied_config or {})
             if expected_config is not None and config != expected_config:
                 return finish({"status": "configuration_changed", "drives": {}})
@@ -1156,20 +1165,22 @@ class CloudSubscribe(_PluginBase):
                         publish(phase, f"{drive}：已扫描 {summary['directories']} 个目录、"
                                 f"{summary['files']} 个媒体；新增 {summary['created']}，"
                                 f"保留 {summary['unchanged']}，读取失败 {summary['read_failed']}，"
-                                f"冲突 {summary['conflicts']}")
+                                f"冲突 {summary['conflicts']}", record=False)
 
-                    def progress(done, total):
-                        if naming_mode == "normal":
-                            publish(phase + 1, f"{drive}：正在核对本地 STRM，{done}/{total}")
-                        else:
+                    def progress(done, total, path, partial):
+                        results[drive] = dict(partial.summary(), status="running")
+                        if naming_mode != "normal":
                             with self._strm_naming_job_lock:
                                 self._strm_naming_job.update({"drive": drive, "phase": "naming",
                                                               "done": done, "total": total})
+                        publish(phase + 1, f"{drive}：正在核对本地 STRM，{done}/{total}",
+                                record=False, current_file="/".join(path))
                     if naming_mode != "normal":
                         with self._strm_naming_job_lock:
                             self._strm_naming_job.update({"drive": drive, "phase": "inventory", "done": 0, "total": 0})
                     organizer = Organizer(local_root, provider, key, route, recognize=recognizer,
-                                          mode=naming_mode, cloud_root=cloud_root, progress=progress)
+                                          mode=naming_mode, cloud_root=cloud_root, progress=progress,
+                                          file_event=tracker.file)
                     # Capture the eligible local files before the cloud scan,
                     # not after it. A missing/incomplete baseline disables cleanup.
                     if cleanup:
@@ -1184,6 +1195,7 @@ class CloudSubscribe(_PluginBase):
                         provider=provider, key=key, root=local_root, cloud_root=cloud_root,
                         origin=origin, route=route, extensions=extensions, still_current=current,
                         record_metadata=names.__setitem__, organizer=organizer, progress_callback=on_scan_progress,
+                        cleanup_baseline=cleanup_baseline,
                     )
                     if naming_mode != "preview":
                         try:
@@ -1201,7 +1213,7 @@ class CloudSubscribe(_PluginBase):
                     elif inventory is not None:
                         results[drive]["subscription_index"] = "scan_required"
                     if cleanup:
-                        publish(phase + 2, f"{drive}：检查失效 STRM 并复核网盘目录", force=True)
+                        publish(phase + 2, f"{drive}：比对本地 STRM 与本轮网盘清单", force=True)
                         report = {"status": "scan_incomplete", "quarantined": 0}
                         if result.cloud_complete and not (result.cancelled or result.limited or result.read_failed
                                                           or result.invalid) and current():
@@ -1226,13 +1238,12 @@ class CloudSubscribe(_PluginBase):
                                             return False
 
                                     report = reconcile_local(
-                                        reader=reader, reference=reference, provider=provider,
-                                        key=key, root=local_root, cloud_root=cloud_root,
+                                        reference=reference, provider=provider, key=key,
+                                        root=local_root, cloud_root=cloud_root,
                                         root_identity=getattr(result, "_root_identity", None),
+                                        inventory=getattr(result, "_cleanup_inventory", None),
                                         origin=origin, route=route,
-                                        # Include live files even when local writing/indexing failed.
-                                        live_urls=(url for _, _, url in organizer.entries),
-                                        delete_confirmed=True,
+                                        delete_confirmed=True, file_event=tracker.file,
                                         cleanup_baseline=cleanup_baseline, still_current=current,
                                         verify_account=verify_account)
                         results[drive]["cleanup"] = report
@@ -1243,7 +1254,7 @@ class CloudSubscribe(_PluginBase):
                                 "保留 .iso.strm", force=True)
                     publish(phase + 3, f"{drive}：已检查 {result.files} 个媒体，新增 {result.created}，"
                             f"更新 {result.updated}，保留 {result.unchanged}，冲突 {result.conflicts}，"
-                            f"读取失败 {result.read_failed}", force=True)
+                            f"读取失败 {result.read_failed}", force=True, record=False)
                     # Detailed media paths are shown only in the administrator UI,
                     # not in routine diagnostic logs.
                     log_summary = {k: v for k, v in results[drive].items()
@@ -1260,7 +1271,8 @@ class CloudSubscribe(_PluginBase):
                 for value in results.values())
             # A completed normal scan should also recognize manually added episodes
             # in the active subscription account. Never run searches from this hook.
-            publish(92, "核对订阅完成情况", force=True)
+            if naming_mode == "normal":
+                publish(92, "核对订阅完成情况", force=True)
             subscription_reconcile = "skipped"
             handler = self._sync_handler
             if naming_mode == "normal" and handler is not None and self._applied_config == config:
@@ -1276,7 +1288,8 @@ class CloudSubscribe(_PluginBase):
                         logger.warning(f"扫描后订阅核对失败：{type(error).__name__}")
                         subscription_reconcile = "failed"
             from .core.services.inbox import refresh_scanned_emby
-            publish(97, "检查是否需要刷新 Emby", force=True)
+            if naming_mode != "preview":
+                publish(97, "检查是否需要刷新 Emby", force=True)
             refreshed = ("preview" if naming_mode == "preview" else
                          refresh_scanned_emby(self, any(value.get("created", 0) or value.get("updated", 0)
                                                        or (value.get("naming") or {}).get("renamed", 0)

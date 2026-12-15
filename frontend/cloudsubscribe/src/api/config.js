@@ -14,7 +14,7 @@ export function createConfigApi(client) {
       return client.post("config/save", payload)
     },
     strmNamingStatus() {
-      return client.get("strm/naming/status")
+      return client.get("strm/naming/status", { timeout: 10000 })
     },
     strmNamingStart(action) {
       return client.post(`strm/naming/start${buildQuery({ action })}`, {})

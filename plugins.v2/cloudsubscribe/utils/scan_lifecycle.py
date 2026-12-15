@@ -31,16 +31,30 @@ class ScanProgress:
         self.events = ()
         self.dropped = 0
 
-    def emit(self, value, text, *, force=False):
+    def _append(self, entry):
+        self.dropped += int(len(self.events) == 150)
+        self.events = (*self.events[-149:], {"at": time(), **entry})
+
+    def file(self, kind, parts, target=None, reason=None):
+        """Admin UI only. Accept relative path components, never playback URLs."""
+        def display(path):
+            text = "/".join(path)
+            return text if len(text) <= 768 else text[:96] + "/…/" + text[-660:]
+        entry = {"kind": kind, "text": display(parts)}
+        if target and target != parts:
+            entry["target"] = display(target)
+        if reason:
+            entry["reason"] = reason
+        self._append(entry)
+
+    def emit(self, value, text, *, force=False, record=True):
         now = self.clock()
         if not force and now - self.last < 1:
             return
         self.last = now
         # Immutable snapshots let status readers copy a running job without a lock.
-        # Only internal stage descriptions and counters go into this bounded log.
-        if not self.events or self.events[-1]["text"] != text:
-            self.dropped += int(len(self.events) == 150)
-            self.events = (*self.events[-149:], {"at": time(), "text": text})
+        if record and (not self.events or self.events[-1]["text"] != text):
+            self._append({"text": text})
         if self.callback:
             try:
                 self.callback(value=value, text=text)

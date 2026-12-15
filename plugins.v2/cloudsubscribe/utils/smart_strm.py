@@ -6,6 +6,7 @@ import hashlib
 import os
 import re
 import stat
+from time import monotonic
 import unicodedata
 from collections import defaultdict
 from contextlib import contextmanager
@@ -229,13 +230,14 @@ def sidecar_pairs(old, new, names):
 
 class Organizer:
     """One account-scoped inventory and batch plan; no cloud mutation methods."""
-    def __init__(self, root, provider, key, route, *, recognize=None, mode="normal", cloud_root=None, progress=None, max_entries=200000):
+    def __init__(self, root, provider, key, route, *, recognize=None, mode="normal", cloud_root=None, progress=None, max_entries=200000, file_event=None):
         self.root = Path(root)
         self.provider, self.key, self.route = provider, key, route
         self.account = account_root(self.root, provider.key, provider.playback_binding).name
         self.recognize, self.mode = recognize, mode
         self.cloud_root = cloud_root
         self.progress = progress
+        self.file_event = file_event
         self.entries = []
         self.inventory = []
         self.index = defaultdict(list)
@@ -284,6 +286,11 @@ class Organizer:
 
     def add(self, relative, item, value):
         self.entries.append((tuple(relative), item, value))
+        self._log("found", (self.account, *relative, item.name))
+
+    def _log(self, kind, source, target=None, reason=None):
+        if self.file_event:
+            self.file_event(kind, source, target, reason)
 
     def _blocked(self, path, old):
         if path == old:
@@ -375,6 +382,7 @@ class Organizer:
     def _conflict(self, result, reason, relative, item, value, paths=(), *,
                   recognized=None, record_metadata=None, record_name=None):
         """Keep conflicts visible and preserve every file; count only verified local links."""
+        self._log("conflict", (self.account, *relative, item.name), reason=reason)
         result.conflicts += 1
         self.stats["conflicts"] += 1
         identity = self.identity(value)
@@ -457,14 +465,17 @@ class Organizer:
                 location = (relative, item.name)
                 if identity and locations.setdefault(identity, location) != location:
                     ambiguous.add(identity)
+        next_update = 0.0
         for index, (relative, item, value) in enumerate(rows, 1):
-            if self.progress and (index == 1 or index % 10 == 0 or index == len(rows)):
-                self.progress(index, len(rows))
             if not current():
                 result.cancelled = True
                 break
+            if self.progress and (monotonic() >= next_update or index == len(rows)):
+                next_update = monotonic() + 0.25
+                self.progress(index, len(rows), (self.account, *relative, item.name), result)
             identity = identities[value] if sync_paths else self.identity(value)
             if not identity:
+                self._log("invalid", (self.account, *relative, item.name))
                 result.invalid += 1
                 continue
             if identity in seen:
@@ -480,6 +491,7 @@ class Organizer:
             if iso and sync_paths and len(old_paths) == 2 and self.mode == "normal":
                 collapsed = self._collapse_iso_pair(old_paths, value, current)
                 if collapsed:
+                    self._log("iso", next(path for path in old_paths if path != collapsed), collapsed)
                     result.iso_legacy_removed += 1
                     self.index[identity] = old_paths = [collapsed]
             if len(old_paths) > 1:
@@ -512,6 +524,7 @@ class Organizer:
             else:
                 target = (self.account, *relative, output_name(item.name))
             if not all(safe_name(p) for p in target):
+                self._log("invalid", (self.account, *relative, item.name))
                 result.invalid += 1
                 continue
             if self._blocked(target, old):
@@ -535,7 +548,11 @@ class Organizer:
                 if len(self.stats["examples"]) < 60:
                     self.stats["examples"].append({"from": "/".join(old) if old else None,
                                                   "to": "/".join(target)})
+            source = old or (self.account, *relative, item.name)
+            pending = bool(self.recognize and (not old or self.mode in {"preview", "apply"}) and not desired)
             if self.mode == "preview":
+                kind = "plan_move" if moving else "plan_create" if not old else "unchanged"
+                self._log(kind, source, target, "unrecognized" if pending else None)
                 self.occupied.add(target)
                 self.occupied.update((*target[:-1], b) for _, b in companions)
                 self.stats["sidecars"] += sum(1 for a, b in companions if old[:-1] != target[:-1] or a != b)
@@ -574,6 +591,9 @@ class Organizer:
                     self.occupied.add(target)
                     self.index[identity] = [target]
                     self._observe(relative, item, value, target, recognized, record_metadata, record_name)
+                    if not collapsed or moving:
+                        self._log("moved" if moving else outcome, source, target,
+                                  "unrecognized" if pending else None)
                 elif outcome == "conflicts":
                     self._conflict(result, "write_conflict", relative, item, value, (old, target),
                                    recognized=recognized, record_metadata=record_metadata, record_name=record_name)

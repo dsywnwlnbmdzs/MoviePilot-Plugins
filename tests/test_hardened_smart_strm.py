@@ -82,6 +82,21 @@ class NamingTests(unittest.TestCase):
             route="d", extensions=[".iso", ".mkv"], still_current=lambda: True,
             organizer=self.organizer(mode, recognize=False))
 
+    def test_preview_apply_and_scan_emit_per_file_actions_without_urls(self):
+        old = self.put(("Drive-115", *self.relative, "old.iso.strm"), self.value("disc1", iso=True))
+        for mode, kind in (("preview", "plan_move"), ("apply", "moved"), ("normal", "unchanged")):
+            log = load("scan_lifecycle").ScanProgress()
+            org = self.organizer(mode)
+            org.file_event = log.file
+            org.add(self.relative, self.item(), self.value("disc1", iso=True))
+            org.finish(scan.ScanResult(), lambda: True)
+            self.assertEqual([entry["kind"] for entry in log.events], ["found", kind])
+            self.assertTrue(log.events[0]["text"].endswith(self.original))
+            self.assertNotIn(self.origin, str(log.events))
+            if mode != "normal":
+                self.assertTrue(log.events[-1]["target"].endswith(".iso.strm"))
+                self.assertEqual(old.exists(), mode == "preview")
+
     def test_only_connected_scoped_providers(self):
         quark = types.SimpleNamespace(key="quark")
         other = types.SimpleNamespace(key="other")

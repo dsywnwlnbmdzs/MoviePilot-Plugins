@@ -123,8 +123,9 @@ def capture_cleanup_baseline(*, root, provider, key, origin, route, still_curren
                 if not safe_name(name) or Path(name).suffix.lower() != '.strm':
                     continue
                 snapshot = _read(fd, name)
-                if snapshot is not None and _signed_id(snapshot[1], key, origin, route, drive, tag):
-                    baseline[(relative, name)] = _snapshot_token(snapshot)
+                playback_id = _signed_id(snapshot[1], key, origin, route, drive, tag) if snapshot else None
+                if playback_id:
+                    baseline[(relative, name)] = (_snapshot_token(snapshot), playback_id)
         return baseline if still_current() else None
     except (OSError, ValueError, TypeError):
         return None
@@ -133,50 +134,11 @@ def capture_cleanup_baseline(*, root, provider, key, origin, route, still_curren
             os.close(rootfd)
 
 
-def _recheck_candidate_ids(reader, reference, root_identity, candidate_ids, still_current):
-    """A renamed local directory is not a cloud path. Recheck the entire root."""
-    queue = [(str(root_identity), 0)]
-    seen = set()
-    found = set()
-    entries = 0
-    while queue:
-        if not still_current() or len(seen) >= 10000:
-            return None
-        directory_id, depth = queue.pop()
-        if directory_id in seen or depth > 64:
-            return None
-        seen.add(directory_id)
-        listing = reader.list_directory(directory_id)
-        if not listing.checked:
-            return None
-        for item in listing.files:
-            entries += 1
-            if entries > MAX_LOCAL_ENTRIES or not still_current() or not safe_name(item.name):
-                return None
-            if item.is_directory:
-                if not item.id:
-                    return None
-                queue.append((str(item.id), depth + 1))
-                continue
-            value = reference.reference_values(item).get(reference.proxy_identifier)
-            if not value:
-                return None
-            if str(value) in candidate_ids:
-                found.add(str(value))
-            if found == candidate_ids:
-                return found
-    return found
-
-
-def reconcile_local(*, reader, reference, provider, key, root, cloud_root, root_identity,
-                    origin, route, live_urls, still_current, verify_account,
-                    cleanup_baseline=None, scan_started_ns=None, delete_confirmed=False,
+def reconcile_local(*, reference, provider, key, root, cloud_root, root_identity,
+                    origin, route, still_current, verify_account, inventory=None,
+                    cleanup_baseline=None, scan_started_ns=None, delete_confirmed=False, file_event=None,
                     max_entries=MAX_LOCAL_ENTRIES, max_quarantine=MAX_QUARANTINE):
-    """Recheck the full remote inventory, parent and account before local cleanup.
-
-    Only explicit cleanup may unlink verified stale pointers. Default callers
-    retain the original recoverable quarantine behavior. No cloud mutations.
-    """
+    """Process only unmatched baseline entries; never list a remote directory."""
     report = {'status': 'unchanged', 'candidates': 0, 'deleted': 0, 'quarantined': 0, 'skipped': 0}
     drive, tag = provider.key, provider.playback_binding
     source = PurePosixPath(cloud_root)
@@ -196,104 +158,47 @@ def reconcile_local(*, reader, reference, provider, key, root, cloud_root, root_
         return report
     if not cleanup_baseline:
         return report
+    if (inventory is None or not inventory.complete or not inventory.verified
+            or inventory.scope != (drive, tag, str(source), str(root_identity))):
+        report['status'] = 'cloud_unconfirmed'
+        return report
+    if len(cleanup_baseline) > max_entries:
+        report['status'] = 'local_limit'
+        return report
     rootfd = os.open(Path(root), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    candidates = []
     drive_name = DRIVE_NAMES[drive]
+    ready = []
     try:
-        try:
-            fd = _directory(rootfd, (drive_name,))
-        except FileNotFoundError:
-            return report
-        os.close(fd)
-        entries = 0
-        live = {_signed_id(str(url).encode("utf-8"), key, origin, route, drive, tag) for url in live_urls}
-        if None in live:
-            report['status'] = 'invalid_scope'
-            return report
-        for path, directories, files, fd in os.fwalk(drive_name, topdown=True, onerror=_raise_walk_error,
-                                                     follow_symlinks=False, dir_fd=rootfd):
-            if not still_current():
-                report['status'] = 'cancelled'
-                return report
-            entries += len(directories) + len(files) + 1
-            relative = Path(path).parts
-            if entries > max_entries or len(relative) > 65:
-                report['status'] = 'local_limit'
-                return report
-            directories[:] = [name for name in directories if safe_name(name)]
-            for name in files:
-                if not safe_name(name) or Path(name).suffix.lower() != '.strm':
-                    continue
-                if not delete_confirmed and len((name + '.removed').encode('utf-8')) > 255:
+        for playback_id, paths in inventory.remaining.items():
+            for (relative, name), before in paths.items():
+                if not still_current():
+                    report['status'] = 'cancelled'
+                    return report
+                if (not relative or relative[0] != drive_name or not safe_name(name)
+                        or not name.lower().endswith('.strm')
+                        or cleanup_baseline.get((relative, name)) != (before, playback_id)
+                        or (relative[1:], Path(name).stem.casefold()) in inventory.stems
+                        or (not delete_confirmed and len((name + '.removed').encode('utf-8')) > 255)):
                     report['skipped'] += 1
                     continue
-                before = cleanup_baseline.get((relative, name))
-                snapshot = _read(fd, name) if before is not None else None
-                if snapshot is None or _snapshot_token(snapshot) != before:
+                try:
+                    fd = _directory(rootfd, relative)
+                except FileNotFoundError:
                     report['skipped'] += 1
                     continue
-                playback_id = _signed_id(snapshot[1], key, origin, route, drive, tag)
-                if not playback_id:
+                try:
+                    snapshot = _read(fd, name)
+                finally:
+                    os.close(fd)
+                if (snapshot is None or _snapshot_token(snapshot) != before
+                        or _signed_id(snapshot[1], key, origin, route, drive, tag) != playback_id):
                     report['skipped'] += 1
                     continue
-                if playback_id in live:
-                    continue
-                candidates.append((relative, name, snapshot, playback_id))
                 report['candidates'] += 1
-                if len(candidates) > max_quarantine:
+                if report['candidates'] > max_quarantine:
                     report['status'] = 'cleanup_limit'
                     return report
-        if not candidates:
-            return report
-        # All candidate parents must be checked in a new directory snapshot.
-        reader.refresh_directories()
-        lookup = reader.resolve_directory(str(source), create=False)
-        if not lookup.checked or str(lookup.directory_id) != str(root_identity):
-            report['status'] = 'cloud_unconfirmed'
-            return report
-        found = _recheck_candidate_ids(reader, reference, root_identity,
-                                       {row[3] for row in candidates}, still_current)
-        if found is None:
-            report['status'] = 'cloud_unconfirmed'
-            return report
-        parents = {}
-        ready = []
-        for relative, name, snapshot, playback_id in candidates:
-            if playback_id in found:
-                report['skipped'] += 1
-                continue
-            if not still_current():
-                report['status'] = 'cancelled'
-                return report
-            parent = str(source.joinpath(*relative[1:]))
-            if parent not in parents:
-                lookup = reader.resolve_directory(parent, create=False)
-                if not lookup.checked:
-                    report['status'] = 'cloud_unconfirmed'
-                    return report
-                if lookup.directory_id is None:
-                    parents[parent] = (set(), set())
-                else:
-                    listing = reader.list_directory(lookup.directory_id)
-                    if not listing.checked:
-                        report['status'] = 'cloud_unconfirmed'
-                        return report
-                    stems, ids = set(), set()
-                    for item in listing.files:
-                        if not safe_name(item.name):
-                            report['status'] = 'cloud_unconfirmed'
-                            return report
-                        if not item.is_directory:
-                            stems.add(Path(item.name).stem.casefold())
-                            value = reference.reference_values(item).get(reference.proxy_identifier)
-                            if value:
-                                ids.add(str(value))
-                    parents[parent] = (stems, ids)
-            stems, ids = parents[parent]
-            if playback_id in ids or Path(name).stem.casefold() in stems:
-                report['skipped'] += 1
-                continue
-            ready.append((relative, name, snapshot))
+                ready.append((relative, name, snapshot))
         if not ready:
             return report
         if not still_current() or not verify_account():
@@ -307,7 +212,7 @@ def reconcile_local(*, reader, reference, provider, key, root, cloud_root, root_
                 try:
                     src = _directory(rootfd, relative)
                     try:
-                        # The complete remote recheck may take minutes. Re-open
+                        # The local file may have changed during the scan. Re-open
                         # every component without symlinks and compare the
                         # pre-scan identity and bytes immediately before unlink.
                         if not still_current() or _read(src, name) != snapshot:
@@ -315,6 +220,8 @@ def reconcile_local(*, reader, reference, provider, key, root, cloud_root, root_
                             continue
                         os.unlink(name, dir_fd=src)
                         report['deleted'] += 1
+                        if file_event:
+                            file_event("deleted", (*relative, name))
                         os.fsync(src)
                     finally:
                         os.close(src)
