@@ -69,3 +69,59 @@ def test_file_events_are_bounded_and_separate_from_dashboard_counts():
     assert p.events[-1]['text'] == 'Drive-115/原名.strm'
     assert p.events[-1]['target'] == 'Drive-115/新名.strm'
     assert dashboard == [{'value': 10, 'text': 'aggregate'}]
+
+
+def test_full_log_survives_tail_limit_and_is_readable_after_close(tmp_path):
+    log = m.ScanLog(tmp_path, 'preview')
+    progress = m.ScanProgress(archive=log)
+    for i in range(750):
+        progress.file('found', ('Drive-115', '电影', f'{i}.mkv'))
+    progress.file('plan_move', ('Drive-115', '原名.strm'), ('Drive-115', '新名.strm'))
+    progress.emit(100, '完成', force=True)
+    log.close()
+    assert not log.error and len(progress.events) == 150 and progress.dropped == 602
+    assert m.log_history(tmp_path, 'scan') == []
+    history = m.log_history(tmp_path, 'naming')
+    assert history[0]['id'] == log.id and history[0]['mode'] == 'preview'
+    cursor, entries = 0, []
+    while True:
+        page = m.log_page(tmp_path, 'naming', log.id, cursor)
+        entries.extend(page['events'])
+        if not page['more']:
+            break
+        assert page['next_cursor'] > cursor
+        cursor = page['next_cursor']
+    assert len(entries) == 752
+    assert entries[0]['text'].endswith('/0.mkv')
+    assert entries[-2]['target'] == 'Drive-115/新名.strm'
+    assert entries[-1]['text'] == '完成'
+
+
+def test_log_archive_separate_modes_expiration_and_path_validation(tmp_path):
+    import os
+    import pytest
+    first = m.ScanLog(tmp_path, 'normal')
+    first.append({'at': 1, 'text': 'first'})
+    first.close()
+    old = tmp_path / 'strm-task-logs' / (first.id + '.jsonl')
+    expired = m.time() - m.LOG_RETENTION_SECONDS - 1
+    os.utime(old, (expired, expired))
+    second = m.ScanLog(tmp_path, 'apply')
+    second.append({'at': 2, 'text': 'second'})
+    second.close()
+    assert not old.exists()
+    assert m.log_history(tmp_path, 'scan') == []
+    assert m.log_history(tmp_path, 'naming')[0]['id'] == second.id
+    for scope, name, cursor in [('scan', second.id, 0), ('naming', '../x', 0),
+                                ('naming', second.id, 1), ('naming', second.id, -1)]:
+        with pytest.raises(ValueError):
+            m.log_page(tmp_path, scope, name, cursor)
+
+
+def test_archive_failure_never_stops_progress(tmp_path):
+    (tmp_path / 'strm-task-logs').write_text('not a directory')
+    log = m.ScanLog(tmp_path, 'normal')
+    progress = m.ScanProgress(archive=log)
+    progress.file('created', ('Drive-115', 'movie.strm'))
+    assert log.error and progress.events[-1]['kind'] == 'created'
+    log.close()

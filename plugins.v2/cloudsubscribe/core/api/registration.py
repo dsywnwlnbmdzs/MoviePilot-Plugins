@@ -70,6 +70,20 @@ class MoviePilotRegistration(OwnerDelegator):
     def api_get_scoped_scan_status(self) -> dict:
         return {"success": True, "data": self.get_scoped_scan_status()}
 
+    def api_strm_log_history(self, scope: str = "scan") -> dict:
+        from ...utils.scan_lifecycle import log_history
+        try:
+            return {"success": True, "data": log_history(self.get_data_path(), scope)}
+        except (OSError, ValueError):
+            return {"success": False, "message": "无法读取 STRM 历史日志"}
+
+    def api_strm_log_page(self, log_id: str, scope: str = "scan", cursor: int = 0) -> dict:
+        from ...utils.scan_lifecycle import log_page
+        try:
+            return {"success": True, "data": log_page(self.get_data_path(), scope, log_id, cursor)}
+        except (OSError, ValueError):
+            return {"success": False, "message": "STRM 日志不存在、已过期或无法读取"}
+
     def api_run_scoped_inbox(self) -> dict:
         result = self.run_scoped_inbox_scan()
         return {"success": result.get("status") == "complete", "data": result,
@@ -91,6 +105,16 @@ class MoviePilotRegistration(OwnerDelegator):
                                     "dependencies": [Depends(get_current_active_superuser)]})
         return [
             *maintenance,
+            {
+                "path": "/strm/logs", "endpoint": self.api_strm_log_history,
+                "methods": ["GET"], "auth": "bear", "summary": "读取 STRM 历史日志列表",
+                "dependencies": [Depends(get_current_active_superuser)],
+            },
+            {
+                "path": "/strm/logs/page", "endpoint": self.api_strm_log_page,
+                "methods": ["GET"], "auth": "bear", "summary": "分页读取完整 STRM 日志",
+                "dependencies": [Depends(get_current_active_superuser)],
+            },
             {
                 "path": "/auto_subscribe/run",
                 "endpoint": self.api_run_auto_subscribe,

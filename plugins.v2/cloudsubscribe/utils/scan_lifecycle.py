@@ -1,5 +1,11 @@
 """One startup scan per plugin instance and bounded, non-sensitive progress."""
 from datetime import timedelta
+import json
+import os
+from pathlib import Path
+import re
+import stat
+from uuid import uuid4
 from threading import Lock
 from time import monotonic, time
 
@@ -24,16 +30,20 @@ class StartupScanGate:
 
 class ScanProgress:
     """Percentage tracks drive-level stages; counts reflect actual scan work."""
-    def __init__(self, callback=None, clock=monotonic):
+    def __init__(self, callback=None, clock=monotonic, archive=None):
         self.callback = callback
         self.clock = clock
         self.last = float('-inf')
         self.events = ()
         self.dropped = 0
+        self.archive = archive
 
     def _append(self, entry):
         self.dropped += int(len(self.events) == 150)
-        self.events = (*self.events[-149:], {"at": time(), **entry})
+        event = {"at": time(), **entry}
+        self.events = (*self.events[-149:], event)
+        if self.archive is not None:
+            self.archive.append(event)
 
     def file(self, kind, parts, target=None, reason=None):
         """Admin UI only. Accept relative path components, never playback URLs."""
@@ -61,3 +71,146 @@ class ScanProgress:
             except Exception:
                 # A broken dashboard must never interrupt the scan.
                 pass
+
+
+
+# Keep the UI tail bounded, but archive every emitted event separately.
+LOG_RETENTION_SECONDS = 30 * 86400
+LOG_PAGE_SIZE = 300
+_LOG_ID = re.compile(r"([0-9]{10})-(normal|preview|apply)-[0-9a-f]{32}")
+_MODES = {"scan": {"normal"}, "naming": {"preview", "apply"}}
+
+
+def _log_dir(data_path):
+    return Path(data_path) / "strm-task-logs"
+
+
+def _log_id(value):
+    return _LOG_ID.fullmatch(value) if isinstance(value, str) else None
+
+
+def _safe_entries(root):
+    for path in root.glob("*.jsonl"):
+        match = _log_id(path.stem)
+        if match is None:
+            continue
+        try:
+            info = path.lstat()
+        except OSError:
+            continue
+        if stat.S_ISREG(info.st_mode):
+            yield path, match, info
+
+
+def _prune_logs(root, now):
+    for path, _, info in _safe_entries(root):
+        if info.st_mtime < now - LOG_RETENTION_SECONDS:
+            try:
+                path.unlink()
+            except OSError:
+                pass
+
+
+class ScanLog:
+    """One private append-only JSONL file per task, independent of the UI tail.
+
+    Write failures are visible in status but never interrupt reconciliation.
+    All contents come from ScanProgress's existing sanitized event contract.
+    """
+    def __init__(self, data_path, mode, now=None):
+        self.id = None
+        self.error = False
+        self._stream = None
+        try:
+            now = time() if now is None else now
+            root = _log_dir(data_path)
+            root.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if root.is_symlink() or mode not in {"normal", "preview", "apply"}:
+                raise OSError("invalid archive directory or mode")
+            _prune_logs(root, now)
+            name = f"{int(now):010d}-{mode}-{uuid4().hex}"
+            fd = os.open(root / (name + ".jsonl"),
+                         os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            self.id = name
+            self._stream = os.fdopen(fd, "wb", buffering=0)
+        except (OSError, TypeError, ValueError):
+            self.error = True
+
+    def append(self, entry):
+        if self._stream is None:
+            return
+        try:
+            record = (json.dumps(entry, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+            if self._stream.write(record) != len(record):
+                raise OSError("short archive write")
+        except (OSError, ValueError, UnicodeError):
+            self.error = True
+            self.close()
+
+    def close(self):
+        stream, self._stream = self._stream, None
+        if stream is not None:
+            try:
+                stream.close()
+            except OSError:
+                self.error = True
+
+    def status(self):
+        return {"log_id": self.id, "log_error": self.error}
+
+
+def log_history(data_path, scope, now=None):
+    if scope not in _MODES:
+        raise ValueError("invalid log scope")
+    now = time() if now is None else now
+    root = _log_dir(data_path)
+    if root.is_symlink():
+        raise ValueError("invalid archive directory")
+    records = [
+        {"id": path.stem, "mode": match.group(2), "started_at": int(match.group(1)),
+         "updated_at": info.st_mtime}
+        for path, match, info in _safe_entries(root)
+        if match.group(2) in _MODES[scope] and info.st_mtime >= now - LOG_RETENTION_SECONDS
+    ]
+    return sorted(records, key=lambda item: (item["started_at"], item["updated_at"], item["id"]),
+                  reverse=True)
+
+
+def log_page(data_path, scope, log_id, cursor=0, now=None):
+    """Read a bounded page by byte position; no re-traversal of cloud or local media."""
+    match = _log_id(log_id)
+    if (scope not in _MODES or match is None or match.group(2) not in _MODES[scope]
+            or not isinstance(cursor, int) or cursor < 0):
+        raise ValueError("invalid log request")
+    now = time() if now is None else now
+    root = _log_dir(data_path)
+    if root.is_symlink():
+        raise ValueError("invalid archive directory")
+    fd = os.open(root / (log_id + ".jsonl"), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_mtime < now - LOG_RETENTION_SECONDS:
+            raise ValueError("archive unavailable")
+        if cursor > info.st_size:
+            raise ValueError("invalid log cursor")
+        if cursor:
+            stream.seek(cursor - 1)
+            if stream.read(1) != b"\n":
+                raise ValueError("invalid log cursor")
+        stream.seek(cursor)
+        entries = []
+        next_cursor = cursor
+        # Limit individual reads as well as the page size, including malformed files.
+        while len(entries) < LOG_PAGE_SIZE:
+            line = stream.readline(65537)
+            if not line:
+                break
+            if len(line) > 65536:
+                raise ValueError("invalid archive record")
+            if not line.endswith(b"\n"):
+                # A concurrent writer may not have completed this record yet.
+                break
+            entries.append(json.loads(line))
+            next_cursor = stream.tell()
+        return {"events": entries, "next_cursor": next_cursor,
+                "more": len(entries) == LOG_PAGE_SIZE and next_cursor < info.st_size}

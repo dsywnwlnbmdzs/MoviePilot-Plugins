@@ -140,6 +140,7 @@
                     <StrmScanPanel
                       v-else-if="field.type === 'scoped-action' && field.action !== 'inbox'"
                       :state="scanState"
+                      :api="namingApi"
                       :busy="scopedActionBusy"
                       :can-scan="field.action === 'scan'"
                       @action="emit('scoped-action', $event)" />

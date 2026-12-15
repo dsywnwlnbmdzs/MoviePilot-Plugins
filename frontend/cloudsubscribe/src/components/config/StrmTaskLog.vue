@@ -12,7 +12,8 @@
       :model-value="data?.total ? Math.min(100, 100 * (data.done || 0) / data.total) : 0" height="2" />
     <div ref="box" class="scan-body" tabindex="0" aria-label="文件处理明细" @scroll="trackScroll">
       <div v-if="!visibleEvents.length && !notice">{{ pending || data?.message || status }}</div>
-      <div v-if="data?.dropped" class="text-medium-emphasis">仅显示最近 {{ data.events.length }} 条记录</div>
+      <div v-if="data?.log_error" class="text-warning">完整日志保存失败或不完整，实时记录不受影响。</div>
+      <div v-if="data?.dropped" class="text-medium-emphasis">实时窗口显示最近 {{ data.events.length }} 条记录{{ data.log_id && !data.log_error ? "，其余请查看完整日志" : "" }}</div>
       <div v-for="(entry, i) in visibleEvents" :key="(data.dropped || 0) + i" class="scan-line">
         <time class="text-medium-emphasis">{{ stamp(entry.at) }}</time>
         <div class="scan-path">

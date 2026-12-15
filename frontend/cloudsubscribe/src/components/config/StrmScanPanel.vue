@@ -9,6 +9,7 @@
         :disabled="Boolean(busy) && !active" @click="active ? collapsed = false : request('scan_status')">
         {{ active ? '展开日志' : '查看扫描日志' }}
       </v-btn>
+      <StrmLogArchive :api="api" scope="scan" :current-id="state.data?.log_id" />
     </div>
     <div v-if="canScan && !state.open" class="text-caption text-medium-emphasis mt-2">
       扫描所有已连接网盘，按已保存的设置处理失效 STRM。
@@ -22,9 +23,11 @@
 <script setup>
 import { computed, ref } from "vue"
 import StrmTaskLog from "./StrmTaskLog.vue"
+import StrmLogArchive from "./StrmLogArchive.vue"
 
 const props = defineProps({
   state: { type: Object, required: true },
+  api: { type: Object, default: null },
   busy: { type: String, default: "" },
   canScan: Boolean,
 })

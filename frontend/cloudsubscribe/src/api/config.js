@@ -13,6 +13,12 @@ export function createConfigApi(client) {
     save(payload) {
       return client.post("config/save", payload)
     },
+    strmLogHistory(scope) {
+      return client.get(`strm/logs${buildQuery({ scope })}`, { timeout: 10000 })
+    },
+    strmLogPage(scope, log_id, cursor = 0) {
+      return client.get(`strm/logs/page${buildQuery({ scope, log_id, cursor })}`, { timeout: 10000 })
+    },
     strmNamingStatus() {
       return client.get("strm/naming/status", { timeout: 10000 })
     },

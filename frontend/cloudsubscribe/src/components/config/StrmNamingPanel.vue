@@ -12,6 +12,7 @@
         :disabled="!enabled || loading || busy || !canApply" @click="confirm = true">执行全部整理</v-btn>
       <v-btn v-if="!busy || !open" variant="text" size="small" :disabled="!api || loading"
         @click="viewLog">{{ busy ? '展开日志' : '查看整理日志' }}</v-btn>
+      <StrmLogArchive :api="api" scope="naming" :current-id="data?.log_id" />
     </div>
     <StrmTaskLog v-if="open" :mode="mode" :data="data" :active="busy"
       :notice="error" :seconds="seconds" @collapse="open = false"
@@ -28,6 +29,7 @@
 <script setup>
 import { computed, onMounted, onBeforeUnmount, ref } from "vue"
 import StrmTaskLog from "./StrmTaskLog.vue"
+import StrmLogArchive from "./StrmLogArchive.vue"
 import ConfirmDialog from "../dialogs/ConfirmDialog.vue"
 
 const props = defineProps({ api: { type: Object, default: null }, enabled: Boolean })

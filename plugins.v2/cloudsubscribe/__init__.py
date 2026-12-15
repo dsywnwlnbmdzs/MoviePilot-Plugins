@@ -1033,7 +1033,7 @@ class CloudSubscribe(_PluginBase):
         from .utils.account_strm import enabled as scoped_enabled, DRIVE_NAMES, playback_origin, binding
         from .utils.scoped_scan import scan_account, scan_providers
         from .utils.scoped_reconcile import capture_cleanup_baseline, reconcile_local
-        from .utils.scan_lifecycle import ScanProgress
+        from .utils.scan_lifecycle import ScanLog, ScanProgress
         from .utils.smart_strm import Organizer
         from .core.services.strm_naming import Recognizer
         from .core.services.runtime import sync_lock
@@ -1055,7 +1055,8 @@ class CloudSubscribe(_PluginBase):
             return {"status": "busy", "drives": {}}
         results = {}
         started = time.time()
-        tracker = ScanProgress(progress_callback)
+        archive = ScanLog(self.get_data_path(), naming_mode)
+        tracker = ScanProgress(progress_callback, archive=archive)
 
         def status_drives():
             # Preview paths and naming examples belong only to the naming job.
@@ -1069,6 +1070,7 @@ class CloudSubscribe(_PluginBase):
                 "elapsed_ms": int((time.time() - started) * 1000),
                 "progress": value, "message": text, "drives": status_drives(),
                 "events": tracker.events, "dropped": tracker.dropped, "current_file": current_file,
+                **archive.status(),
             }
             if naming_mode == "normal":
                 self._scoped_scan_runtime = snapshot
@@ -1077,9 +1079,11 @@ class CloudSubscribe(_PluginBase):
                     self._strm_naming_job.update(snapshot)
 
         def finish(result):
+            tracker.emit(100, "STRM 扫描结束：" + result["status"], force=True)
+            archive.close()
             result = dict(result, started_at=started, finished_at=time.time(),
                           elapsed_ms=int((time.time() - started) * 1000),
-                          events=tracker.events, dropped=tracker.dropped)
+                          events=tracker.events, dropped=tracker.dropped, **archive.status())
             if naming_mode == "normal":
                 public = dict(result, drives=status_drives())
                 self._scoped_scan_runtime = copy.deepcopy(public)
@@ -1087,7 +1091,6 @@ class CloudSubscribe(_PluginBase):
                     self.save_data("scoped_strm_last_scan", public)
                 except Exception as error:
                     logger.warning(f"STRM 扫描结果保存失败：{type(error).__name__}")
-            tracker.emit(100, "STRM 扫描结束：" + result["status"], force=True)
             return result
 
         try:
@@ -1307,6 +1310,7 @@ class CloudSubscribe(_PluginBase):
             logger.warning(f"分盘 STRM 扫描配置无效：{type(error).__name__}")
             return finish({"status": "failed", "drives": results, "error_type": type(error).__name__})
         finally:
+            archive.close()
             self._scoped_scan_lock.release()
             try:
                 self._apply_pending_config_if_idle()
