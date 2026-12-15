@@ -99,7 +99,7 @@ def test_full_log_survives_tail_limit_and_is_readable_after_close(tmp_path):
 
 def test_log_archive_separate_modes_expiration_and_path_validation(tmp_path):
     import os
-    import pytest
+    from unittest import TestCase
     first = m.ScanLog(tmp_path, 'normal')
     first.append({'at': 1, 'text': 'first'})
     first.close()
@@ -114,7 +114,7 @@ def test_log_archive_separate_modes_expiration_and_path_validation(tmp_path):
     assert m.log_history(tmp_path, 'naming')[0]['id'] == second.id
     for scope, name, cursor in [('scan', second.id, 0), ('naming', '../x', 0),
                                 ('naming', second.id, 1), ('naming', second.id, -1)]:
-        with pytest.raises(ValueError):
+        with TestCase().assertRaises(ValueError):
             m.log_page(tmp_path, scope, name, cursor)
 
 
