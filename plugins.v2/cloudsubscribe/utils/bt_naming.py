@@ -97,7 +97,7 @@ def evidence(source, team=""):
             groups[label] = m[0]
     if (isinstance(team, str) and re.fullmatch(r"[A-Za-z0-9@_-]{2,40}", team)
             and re.search(r"(?<![A-Za-z0-9])" + re.escape(team) + r"(?![A-Za-z0-9])", source, re.I)
-            and team.casefold() not in {x.casefold() for x in groups}):
+            and team.casefold().split("@", 1)[0] not in {x.casefold() for x in groups}):
         groups[team] = team
     # CHDBits is the publication site when a release explicitly says SGNB@CHDBits.
     if "SGNB" in groups and re.search(r"sgnb\s*@\s*chd", source, re.I):

@@ -292,6 +292,17 @@ class NamingTests(unittest.TestCase):
         self.assertFalse(result.summary()["complete"])
         self.assertTrue(old.exists())
 
+    def test_inbox_preserves_bt_name_and_existing_signed_reference(self):
+        old = self.put(("Drive-115", *self.relative, "old.iso.strm"), self.value("disc1", iso=True))
+        new_name = "阿凡达.水之道.Avatar.The.Way.of.Water.2022.2160p-[SGNB.次国].iso"
+        path, status = smart.write_managed(self.root, self.provider, KEY, "d", self.relative,
+            self.item(new_name), self.value("disc1", iso=True), current=lambda: True,
+            recognize=lambda rel, name: self.movie, cloud_root="/library", preserve_source_name=True)
+        self.assertEqual(path, self.root.joinpath("Drive-115", *self.relative, new_name + ".strm"))
+        self.assertFalse(old.exists())
+        self.assertEqual(path.read_text(), self.value("disc1", iso=True))
+        self.assertEqual(list(self.root.rglob("*.strm")), [path])
+
     def test_transfer_reuses_normalized_identity(self):
         value = self.value("disc1", iso=True)
         path, status = smart.write_managed(self.root, self.provider, KEY, "d", self.relative,

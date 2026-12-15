@@ -10,6 +10,7 @@ def test_bt_title_and_evidenced_sgnb_number():
     prefix = bt.identity_prefix("异形：契约", "Alien: Covenant", "2017")
     result = bt.render(source, prefix, {"tags": ["2160p"], "notes": ["次国", "简繁英", "菜修"]})
     assert result == "异形.契约.Alien.Covenant.2017.2160p-[SGNB.次国.简繁英.菜修].iso"
+    assert bt.render(source, prefix, {"tags": ["2160p"], "notes": ["次国", "简繁英", "菜修"]}, team="SGNB@CHD-24802") == result
     with TestCase().assertRaises(bt.NamingRejected):
         bt.render(source, prefix, {"tags": ["2160p"], "notes": ["第1部"]})
 

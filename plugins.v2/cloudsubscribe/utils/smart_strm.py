@@ -503,7 +503,7 @@ class Organizer:
             old = old_paths[0] if old_paths else None
             desired = None
             recognized = None
-            if self.recognize and (not old or self.mode in {"preview", "apply"}):
+            if self.recognize and (not old or self.preserve_source_name or self.mode in {"preview", "apply"}):
                 try:
                     recognized = self.recognize(relative, item.name)
                     desired = smart_path(relative, item.name, recognized)

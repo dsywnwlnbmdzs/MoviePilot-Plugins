@@ -89,7 +89,7 @@ class MoviePilotRegistration(OwnerDelegator):
 
     def api_run_scoped_inbox(self) -> dict:
         result = self.run_scoped_inbox_scan()
-        return {"success": result.get("status") == "complete", "data": result,
+        return {"success": result.get("status") in {"complete", "partial"}, "data": result,
                 "message": "中转目录整理结束" if result.get("status") == "complete" else "请检查整理状态"}
 
     def get_api(self) -> List[Dict[str, Any]]:
