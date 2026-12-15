@@ -137,6 +137,22 @@
                       :rebuildable="Boolean(field.rebuild)"
                       @refresh="emit('refresh-account', field.accountKey)"
                       @rebuild="requestRebuild(field)" />
+                    <div v-else-if="field.type === 'scoped-action'">
+                      <v-btn
+                        color="primary"
+                        variant="tonal"
+                        prepend-icon="mdi-refresh"
+                        :loading="scopedActionBusy === field.action"
+                        :disabled="Boolean(scopedActionBusy)"
+                        @click="emit('scoped-action', field.action)">
+                        {{ field.label }}
+                      </v-btn>
+                      <div class="text-caption text-medium-emphasis mt-2">{{ field.hint }}</div>
+                      <v-alert v-if="scopedActionResult?.action === field.action"
+                        class="mt-2" density="compact" type="info" variant="tonal">
+                        {{ scopedActionResult.text }}
+                      </v-alert>
+                    </div>
                     <v-alert v-else-if="field.type === 'info'" type="info" variant="tonal" density="compact">
                       <div class="text-body-2 font-weight-medium mb-1">
                         {{ field.label }}
@@ -618,6 +634,8 @@ const props = defineProps({
   testingAutoSubscribeProxy: { type: Boolean, default: false },
   hdhiveOauthAction: { type: String, default: "" },
   proxyPortStatus: { type: Object, default: () => ({}) },
+  scopedActionBusy: { type: String, default: "" },
+  scopedActionResult: { type: Object, default: null },
 })
 
 function proxyPortState(field) {
@@ -671,6 +689,7 @@ function getAccountInfo(field) {
   return field.data || {}
 }
 const emit = defineEmits([
+  "scoped-action",
   "scan",
   "browse-directory",
   "test-source",

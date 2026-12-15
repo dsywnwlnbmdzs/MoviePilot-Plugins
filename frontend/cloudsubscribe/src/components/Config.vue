@@ -188,6 +188,9 @@
                   :testing-auto-subscribe-proxy="testingAutoSubscribeProxy"
                   :hdhive-oauth-action="hdhiveOauthAction"
                   :proxy-port-status="proxyPortStatus"
+                   :scoped-action-busy="scopedActionBusy"
+                   :scoped-action-result="scopedActionResult"
+                   @scoped-action="runScopedMaintenance"
                   @scan="openQrCode"
                   @browse-directory="openDirectoryPicker"
                   @test-source="openSourceTest"
@@ -599,6 +602,8 @@ const props = defineProps({
 const emit = defineEmits(["save", "close", "switch", "layout"])
 const api = props.api
 const pluginApi = createPluginApi(api, () => props.pluginId || "CloudSubscribe")
+const scopedActionBusy = ref("")
+const scopedActionResult = ref(null)
 
 const pluginDetail = ref(null)
 
@@ -779,6 +784,7 @@ const qrVisible = ref(false),
   messageType = ref("success"),
   messageVisible = ref(false)
 const options = reactive({
+  scopedStrmEnabled: false,
   sections: [],
   subscribes: [],
   mediaservers: [],
@@ -942,6 +948,7 @@ const sourceTest = reactive({
 
 function applyOptions(data) {
   applyDisplayCatalog(data)
+  if ("scoped_strm_enabled" in data) options.scopedStrmEnabled = data.scoped_strm_enabled === true
   Object.entries(data.defaults || {}).forEach(([key, value]) => {
     if (!(key in config)) config[key] = value
   })
@@ -1074,6 +1081,60 @@ function notify(text, type = "success") {
   message.value = text
   messageType.value = type
   messageVisible.value = true
+}
+
+async function runScopedMaintenance(action) {
+  if (scopedActionBusy.value || !["scan", "inbox", "scan_status"].includes(action)) return
+  scopedActionBusy.value = action
+  scopedActionResult.value = null
+  const labels = {
+    complete: "完成", partial: "部分完成", busy: "任务正在运行", disabled: "未启用",
+    running: "正在扫描", never: "尚未扫描", startup_skipped: "启动扫描已消费或取消",
+    missing_local_root: "未配置 STRM 本地目录",
+    not_connected: "未连接", unverified_account: "账号未确认",
+    missing_explicit_media_root: "请指定媒体库根目录", listener_unavailable: "播放代理不可用",
+    failed: "失败", review: "待检查", native_tasks_pending: "有未完成转存任务",
+    unchanged: "无须清理", quarantined: "已隔离", scan_incomplete: "扫描不完整，保留文件",
+    cloud_unconfirmed: "网盘状态未确认", account_unverified: "账号未确认",
+    cleanup_limit: "超过单次清理上限", local_limit: "超过本地扫描上限",
+    local_error: "本地操作异常", recheck_failed: "复核失败", cancelled: "已取消",
+    invalid_scope: "范围无效", offline_tasks_pending: "离线任务未完成",
+  }
+  const label = (status) => labels[status] || status || "待检查"
+  try {
+    const response = await pluginApi.config.runScopedMaintenance(action)
+    const data = response.data?.data || response.data || {}
+    const details = Object.entries(data.drives || {}).map(([drive, value]) => {
+      const name = drive === "115" ? "115" : drive === "quark" ? "夸克" : drive
+      if (action === "scan" || action === "scan_status") {
+        const state = value.status === "running" ? "正在扫描" : value.complete ? "扫描完成" : label(value.status || "scan_incomplete")
+        const cleanup = value.cleanup
+        return name + "：" + state + "，目录 " + (value.directories || 0) + "，媒体 " + (value.files || 0)
+          + "，新增 " + (value.created || 0) + "，保留 " + (value.unchanged || 0)
+          + "，读取失败 " + (value.read_failed || 0) + "，冲突 " + (value.conflicts || 0)
+          + "，无效 " + (value.invalid || 0) + (value.limited ? "，达到扫描上限" : "")
+          + (value.cancelled ? "，已取消" : "") + (value.error_type ? "，错误：" + value.error_type : "")
+          + (cleanup ? "，清理 " + (cleanup.quarantined || 0) + "（" + label(cleanup.status) + "）" : "")
+      }
+      return name + "：" + label(value.status) + "，发现 " + (value.discovered || 0) + "，移库 " + (value.moved || 0)
+        + "，待检查 " + ((value.review || 0) + (value.unrecognized || 0))
+    })
+    const refresh = { requested: "已请求刷新", retry_pending: "待重试", disabled: "未启用", unchanged: "无变化", not_configured: "未配置" }
+    const text = [label(data.status || "failed"),
+      ...(data.started_at ? ["开始：" + new Date(data.started_at * 1000).toLocaleString()] : []),
+      ...(data.finished_at ? ["结束：" + new Date(data.finished_at * 1000).toLocaleString()] : []),
+      ...(Number.isFinite(data.elapsed_ms) ? ["耗时 " + Math.round(data.elapsed_ms / 1000) + " 秒"] : []),
+      ...(data.error_type ? ["错误：" + data.error_type] : []), ...details,
+      ...(data.emby_refresh ? ["Emby：" + (refresh[data.emby_refresh] || data.emby_refresh)] : [])].join("；")
+    scopedActionResult.value = { action, text }
+    notify(text, response.success && data.status === "complete" ? "success" : "warning")
+  } catch (error) {
+    const text = "操作请求未确认，请查看插件日志或稍后检查状态"
+    scopedActionResult.value = { action, text }
+    notify(text, "warning")
+  } finally {
+    scopedActionBusy.value = ""
+  }
 }
 
 async function testSearchProxy() {

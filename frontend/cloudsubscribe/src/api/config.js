@@ -19,6 +19,12 @@ export function createConfigApi(client) {
     strmNamingStart(action) {
       return client.post(`strm/naming/start${buildQuery({ action })}`, {})
     },
+    runScopedMaintenance(action) {
+      if (action === "scan_status") return client.get("strm/status")
+      const endpoints = { scan: "strm/scan", inbox: "inbox/run" }
+      if (!Object.hasOwn(endpoints, action)) throw new Error("未知维护操作")
+      return client.post(endpoints[action], {}, { timeout: 0 })
+    },
     portCheck(port) {
       return client.get(`strm/port_check${buildQuery({ port })}`)
     },
