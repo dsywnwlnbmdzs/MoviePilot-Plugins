@@ -84,6 +84,9 @@ class MoviePilotRegistration(OwnerDelegator):
         except (OSError, ValueError):
             return {"success": False, "message": "STRM 日志不存在、已过期或无法读取"}
 
+    def api_get_scoped_inbox_status(self) -> dict:
+        return {"success": True, "data": self.get_scoped_inbox_status()}
+
     def api_run_scoped_inbox(self) -> dict:
         result = self.run_scoped_inbox_scan()
         return {"success": result.get("status") == "complete", "data": result,
@@ -96,6 +99,9 @@ class MoviePilotRegistration(OwnerDelegator):
         if scoped_enabled():
             maintenance.append({"path": "/strm/status", "endpoint": self.api_get_scoped_scan_status,
                                 "methods": ["GET"], "auth": "bear", "summary": "查询 STRM 扫描状态",
+                                "dependencies": [Depends(get_current_active_superuser)]})
+            maintenance.append({"path": "/inbox/status", "endpoint": self.api_get_scoped_inbox_status,
+                                "methods": ["GET"], "auth": "bear", "summary": "查询转存目录整理状态",
                                 "dependencies": [Depends(get_current_active_superuser)]})
             for path, endpoint, summary in (
                     ("/strm/scan", self.api_run_scoped_strm_scan, "立即扫描并按已保存设置整理 STRM"),

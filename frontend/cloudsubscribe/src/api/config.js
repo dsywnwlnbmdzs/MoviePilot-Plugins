@@ -27,6 +27,7 @@ export function createConfigApi(client) {
     },
     runScopedMaintenance(action) {
       if (action === "scan_status") return client.get("strm/status", { timeout: 10000 })
+      if (action === "inbox_status") return client.get("inbox/status", { timeout: 10000 })
       const endpoints = { scan: "strm/scan", inbox: "inbox/run" }
       if (!Object.hasOwn(endpoints, action)) throw new Error("未知维护操作")
       return client.post(endpoints[action], {}, { timeout: 0 })

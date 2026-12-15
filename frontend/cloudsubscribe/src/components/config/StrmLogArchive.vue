@@ -2,7 +2,7 @@
   <v-btn size="small" variant="text" :disabled="!api" @click="show">查看完整日志</v-btn>
   <v-dialog v-model="open" max-width="1000">
     <v-card>
-      <v-card-title>完整 STRM 日志</v-card-title>
+      <v-card-title>{{ scope === "inbox" ? "完整转存目录整理日志" : "完整 STRM 日志" }}</v-card-title>
       <v-card-text>
         <div class="text-caption text-medium-emphasis mb-3">按任务保存最近 30 天的完整记录，实时日志不受影响。</div>
         <div class="d-flex align-center flex-wrap ga-2">
@@ -40,9 +40,10 @@ const props = defineProps({
 const open = ref(false), busy = ref(false), downloading = ref(false), error = ref("")
 const records = ref([]), selected = ref(""), events = ref([]), more = ref(false)
 const cursor = ref(0), nextCursor = ref(0), previous = ref([])
-const modes = { normal: "全盘扫描", preview: "整理预览", apply: "执行整理" }
+const modes = { normal: "全盘扫描", preview: "整理预览", apply: "执行整理", inbox: "转存目录整理" }
 const actions = {
   found: "读取", created: "新增", unchanged: "保留", updated: "更新", moved: "已迁移",
+  deferred: "待处理", recognizing: "分析命名", ai_named: "AI 命名", normalized: "规范命名",
   deleted: "已删除", conflict: "冲突", invalid: "无效", directory_removed: "清理空目录",
   iso: "已移除旧链接", plan_move: "拟迁移", plan_create: "拟新增",
 }

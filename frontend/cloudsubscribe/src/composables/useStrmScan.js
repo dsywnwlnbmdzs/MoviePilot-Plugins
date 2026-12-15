@@ -18,12 +18,19 @@ const labels = {
   target_occupied: "目标 STRM 已被占用", sidecar_occupied: "字幕或元数据同名",
   move_refused: "安全移动被拒绝", write_conflict: "STRM 写入冲突",
   ready: "集数索引可用", scan_required: "集数索引待确认",
+  waiting_stable_or_cooldown: "等待文件稳定、冷却或下批处理", ai_unavailable: "AI 不可用",
+  already_standard: "已符合规范", ai_named: "AI 命名", normalized: "规范命名",
+  unverified_title: "片名未确认", unsupported_ai_evidence: "AI 返回无依据参数", invalid_ai_result: "AI 返回格式无效",
+  ambiguous_resolution: "分辨率冲突", empty_ai_selection: "AI 未保留有效信息",
+  target_name_too_long_or_unsafe: "文件名过长或不合法", index_update_failed: "索引更新失败",
+  rename_not_confirmed: "网盘改名未确认", targeted_notification_queued: "已排队通知",
 }
 export const label = (status) => labels[status] || status || "待检查"
 
 // The scan POST stays open until completion. GET is read-only and may finish
 // after the POST, so discard responses belonging to a previous generation.
-export function useStrmScan(api, busy) {
+export function useStrmScan(api, busy, task = "scan") {
+  const statusAction = task + "_status"
   const state = reactive({ open: false, data: null, notice: "", seconds: 0 })
   let generation = 0
   let timer, clock
@@ -31,7 +38,7 @@ export function useStrmScan(api, busy) {
     generation++
     clearTimeout(timer)
     clearInterval(clock)
-    if (busy.value === "scan" || busy.value === "scan_status") busy.value = ""
+    if (busy.value === task || busy.value === statusAction) busy.value = ""
   }
   onBeforeUnmount(stop)
 
@@ -61,7 +68,7 @@ export function useStrmScan(api, busy) {
     const id = ++generation
     busy.value = action
     Object.assign(state, { open: true, data: null, seconds: 0, notice: "" })
-    let pending = action === "scan"
+    let pending = action === task
     let observed = null
     let failures = 0
     let polling = false
@@ -73,7 +80,7 @@ export function useStrmScan(api, busy) {
       polling = true
       clearTimeout(timer)
       try {
-        const data = await read("scan_status")
+        const data = await read(statusAction)
         if (id !== generation) return
         failures = 0
         if (data.status === "running") {
@@ -105,7 +112,7 @@ export function useStrmScan(api, busy) {
 
     if (!pending) return poll()
     timer = setTimeout(poll, 600)
-    read("scan").then((data) => {
+    read(task).then((data) => {
       if (id !== generation) return
       pending = false
       if (data.status === "busy" || data.status === "running") {

@@ -37,6 +37,10 @@
       <div v-for="(item, drive) in visibleDrives" :key="drive" class="scan-drive">
         <strong>{{ drive === 'quark' ? '夸克' : drive }} · {{ driveState(item) }}</strong>
         <span v-if="item.error_type" class="text-error"> {{ item.error_type }}</span>
+        <div v-if="inbox && item.discovered != null">
+          发现 {{ item.discovered }} · 稳定 {{ item.stable }} · 已移库 {{ item.moved }} · AI 命名 {{ item.ai_named || 0 }}
+          · STRM 新增 {{ item.strm_created || 0 }} · 更新 {{ item.strm_updated || 0 }} · 待检查 {{ (item.review || 0) + (item.unrecognized || 0) }}
+        </div>
         <div v-if="item.directories != null">
           目录 {{ item.directories }} · 媒体 {{ item.files }}
           <template v-if="!naming || item.naming || !active">
@@ -100,11 +104,13 @@ const props = defineProps({
 })
 const emit = defineEmits(["collapse"])
 const data = computed(() => props.data)
-const naming = computed(() => props.mode !== "scan")
+const inbox = computed(() => props.mode === "inbox")
+const naming = computed(() => props.mode !== "scan" && !inbox.value)
 const preview = computed(() => props.mode === "preview")
-const title = computed(() => preview.value ? "整理预览日志" : naming.value ? "整理日志" : "扫描日志")
+const title = computed(() => inbox.value ? "转存目录整理日志" : preview.value ? "整理预览日志" : naming.value ? "整理日志" : "扫描日志")
 const actions = {
   found: "读取", created: "新增", unchanged: "保留", updated: "更新",
+  deferred: "待处理", recognizing: "分析命名", ai_named: "AI 命名", normalized: "规范命名",
   moved: "已迁移", deleted: "已删除", conflict: "冲突", invalid: "无效",
   directory_removed: "清理空目录", iso: "已移除旧链接", plan_move: "拟迁移", plan_create: "拟新增",
 }
@@ -123,7 +129,7 @@ const visibleEvents = computed(() => (data.value?.events || []).filter(entry => 
 }))
 const box = ref(null)
 const status = computed(() => props.active
-  ? (preview.value ? "预览中" : naming.value ? "整理中" : data.value ? "扫描中" : "请求中")
+  ? (preview.value ? "预览中" : naming.value || inbox.value ? "整理中" : data.value ? "扫描中" : "请求中")
   : props.notice ? "状态待确认" : label(data.value?.status))
 const tone = computed(() => props.active ? "text-primary"
   : props.notice ? "text-warning" : ({ complete: "text-success", failed: "text-error", partial: "text-warning" })[data.value?.status])

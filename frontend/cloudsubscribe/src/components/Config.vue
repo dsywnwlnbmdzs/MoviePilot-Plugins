@@ -189,6 +189,7 @@
                   :hdhive-oauth-action="hdhiveOauthAction"
                   :proxy-port-status="proxyPortStatus"
                   :scan-state="scanState"
+                  :inbox-state="inboxState"
                   :scoped-action-busy="scopedActionBusy"
                   :scoped-action-result="scopedActionResult"
                   @scoped-action="runScopedMaintenance"
@@ -607,6 +608,7 @@ const pluginApi = createPluginApi(api, () => props.pluginId || "CloudSubscribe")
 const scopedActionBusy = ref("")
 const scopedActionResult = ref(null)
 const { state: scanState, start: startScan } = useStrmScan(pluginApi.config, scopedActionBusy)
+const { state: inboxState, start: startInbox } = useStrmScan(pluginApi.config, scopedActionBusy, "inbox")
 
 const pluginDetail = ref(null)
 
@@ -1086,36 +1088,10 @@ function notify(text, type = "success") {
   messageVisible.value = true
 }
 
-async function runScopedMaintenance(action) {
+function runScopedMaintenance(action) {
   if (scopedActionBusy.value) return
   if (action === "scan" || action === "scan_status") return startScan(action)
-  if (action !== "inbox") return
-  scopedActionBusy.value = action
-  scopedActionResult.value = null
-  try {
-    const response = await pluginApi.config.runScopedMaintenance(action)
-    const data = response.data?.data || response.data || {}
-    const details = Object.entries(data.drives || {}).map(([drive, value]) => {
-      const name = drive === "115" ? "115" : drive === "quark" ? "夸克" : drive
-      return name + "：" + label(value.status) + "，发现 " + (value.discovered || 0) + "，移库 " + (value.moved || 0)
-        + "，待检查 " + ((value.review || 0) + (value.unrecognized || 0))
-    })
-    const refresh = { requested: "已请求刷新", retry_pending: "待重试", disabled: "未启用", unchanged: "无变化", not_configured: "未配置" }
-    const text = [label(data.status || "failed"),
-      ...(data.started_at ? ["开始：" + new Date(data.started_at * 1000).toLocaleString()] : []),
-      ...(data.finished_at ? ["结束：" + new Date(data.finished_at * 1000).toLocaleString()] : []),
-      ...(Number.isFinite(data.elapsed_ms) ? ["耗时 " + Math.round(data.elapsed_ms / 1000) + " 秒"] : []),
-      ...(data.error_type ? ["错误：" + data.error_type] : []), ...details,
-      ...(data.emby_refresh ? ["Emby：" + (refresh[data.emby_refresh] || data.emby_refresh)] : [])].join("；")
-    scopedActionResult.value = { action, text }
-    notify(text, response.success && data.status === "complete" ? "success" : "warning")
-  } catch (error) {
-    const text = "操作请求未确认，请查看插件日志或稍后检查状态"
-    scopedActionResult.value = { action, text }
-    notify(text, "warning")
-  } finally {
-    scopedActionBusy.value = ""
-  }
+  if (action === "inbox" || action === "inbox_status") return startInbox(action)
 }
 
 async function testSearchProxy() {

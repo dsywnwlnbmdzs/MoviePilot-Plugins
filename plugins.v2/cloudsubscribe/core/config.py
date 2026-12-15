@@ -151,6 +151,7 @@ class UIConfig:
             "cloud_drive": "115",
             "organize_after_transfer": True,
             "auto_inbox_enabled": False,
+            "auto_inbox_ai_naming": False,
             "auto_inbox_interval_minutes": 5,
             "organize_subtitles": True,
             "subtitle_traditional_to_simplified": False,
@@ -413,6 +414,7 @@ class UIConfig:
         validate_cloud_routing(target)
         from ..utils.scoped_inbox import inbox_interval
         target["auto_inbox_interval_minutes"] = inbox_interval(target.get("auto_inbox_interval_minutes"))
+        target["auto_inbox_ai_naming"] = target.get("auto_inbox_ai_naming") is True
         from ..utils.subscription_schedule import cooldown_hours
         target["subscribe_cooldown_hours"] = cooldown_hours(target.get("subscribe_cooldown_hours", 3))
         current_year = datetime.datetime.now().year

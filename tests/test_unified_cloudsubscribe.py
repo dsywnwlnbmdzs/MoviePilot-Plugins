@@ -56,7 +56,7 @@ class UnifiedContracts(unittest.TestCase):
 
 def load_function_tests():
     suite = unittest.TestSuite()
-    for name in ("test_scan_lifecycle.py", "test_subscription_schedule.py", "test_scoped_reconcile.py"):
+    for name in ("test_scan_lifecycle.py", "test_subscription_schedule.py", "test_scoped_reconcile.py", "test_bt_inbox_naming.py"):
         scope = runpy.run_path(str(PATCH_TESTS / name))
         for label, func in sorted(scope.items()):
             if not label.startswith("test_") or not inspect.isfunction(func):

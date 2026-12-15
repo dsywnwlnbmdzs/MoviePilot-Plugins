@@ -71,6 +71,15 @@ export function createTransferSection(options) {
             show: enabled("organize_after_transfer"),
           },
           {
+            key: "auto_inbox_ai_naming",
+            label: "AI 智能 BT 媒体命名",
+            type: "switch",
+            default: false,
+            cols: 4,
+            hint: "使用 MP 已配置的 AI 模型及代理；中英文片名、版本和简写备注同步到网盘与 STRM。识别或 AI 失败时保留在暂存目录。",
+            show: (config) => config.organize_after_transfer && config.auto_inbox_enabled,
+          },
+          {
             key: "auto_inbox_interval_minutes",
             label: "自动整理扫描间隔",
             type: "select",

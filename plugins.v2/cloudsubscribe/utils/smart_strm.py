@@ -230,7 +230,7 @@ def sidecar_pairs(old, new, names):
 
 class Organizer:
     """One account-scoped inventory and batch plan; no cloud mutation methods."""
-    def __init__(self, root, provider, key, route, *, recognize=None, mode="normal", cloud_root=None, progress=None, max_entries=200000, file_event=None):
+    def __init__(self, root, provider, key, route, *, recognize=None, mode="normal", cloud_root=None, progress=None, max_entries=200000, file_event=None, preserve_source_name=False):
         self.root = Path(root)
         self.provider, self.key, self.route = provider, key, route
         self.account = account_root(self.root, provider.key, provider.playback_binding).name
@@ -238,6 +238,7 @@ class Organizer:
         self.cloud_root = cloud_root
         self.progress = progress
         self.file_event = file_event
+        self.preserve_source_name = preserve_source_name
         self.entries = []
         self.inventory = []
         self.index = defaultdict(list)
@@ -513,6 +514,8 @@ class Organizer:
                     if len(self.stats["pending_examples"]) < 60:
                         self.stats["pending_examples"].append("/".join(old) if old else
                             "/".join((self.account, *relative, item.name)))
+            if self.preserve_source_name:
+                desired = (*relative, output_name(item.name))
             if desired:
                 target = (self.account, *desired)
             elif old:
@@ -531,7 +534,7 @@ class Organizer:
             if self._blocked(target, old):
                 # Distinct recognized editions must survive filename collisions.
                 original_target = target
-                target = version_path(target, identity) if desired else None
+                target = version_path(target, identity) if desired and not self.preserve_source_name else None
                 if not target or self._blocked(target, old):
                     self._conflict(result, "target_occupied", relative, item, value,
                                    (old, original_target, target), recognized=recognized,
@@ -637,10 +640,12 @@ class Organizer:
 
 
 def write_managed(root, provider, key, route, relative, item, value, *, current,
-                  recognize=None, cloud_root=None, record_metadata=None, record_inventory=None):
+                  recognize=None, cloud_root=None, record_metadata=None, record_inventory=None,
+                  preserve_source_name=False):
     """Single-file entry point for transfer and inbox paths; reuse by identity."""
     from .scoped_scan import ScanResult
-    organizer = Organizer(root, provider, key, route, recognize=recognize, cloud_root=cloud_root)
+    organizer = Organizer(root, provider, key, route, recognize=recognize, cloud_root=cloud_root,
+                          preserve_source_name=preserve_source_name)
     organizer.add(relative, item, value)
     result = ScanResult()
     organizer.finish(result, current, record_metadata=record_metadata)

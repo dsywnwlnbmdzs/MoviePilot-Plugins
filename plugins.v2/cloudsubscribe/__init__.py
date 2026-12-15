@@ -629,7 +629,7 @@ class CloudSubscribe(_PluginBase):
             "p115_media_path", "quark_media_path", "cloud_drive",
             "scoped_strm_scan_enabled", "scoped_strm_scan_cron", "scoped_strm_scan_on_start",
             "strm_proxy_enabled", "strm_generate_enabled", "local_resource_path", "strm_base_url",
-            "auto_inbox_enabled", "auto_inbox_interval_minutes", "organize_after_transfer", "p115_transfer_path", "quark_transfer_path",
+            "auto_inbox_enabled", "auto_inbox_interval_minutes", "auto_inbox_ai_naming", "organize_after_transfer", "p115_transfer_path", "quark_transfer_path",
         }
         try:
             from .core.checkin_manager import get_checkin_definitions
@@ -956,6 +956,16 @@ class CloudSubscribe(_PluginBase):
         self._cloud_drive_registry = self._drive_manager.registry
         self._cloud_drive = self._drive_manager.active_drive
         self._cross_transfer_manager = self._drive_manager.cross_transfer_manager
+
+    def get_scoped_inbox_status(self) -> dict:
+        current = self.__dict__.get("_scoped_inbox_runtime")
+        if current:
+            snapshot = copy.deepcopy(current)
+            if snapshot.get("status") == "running" and snapshot.get("started_at"):
+                import time
+                snapshot["elapsed_ms"] = max(0, int((time.time() - snapshot["started_at"]) * 1000))
+            return snapshot
+        return self.get_data("scoped_inbox_last_run") or {"status": "never", "drives": {}}
 
     def run_scoped_inbox_scan(self) -> dict:
         """Discover stable files in the configured drive staging directories."""

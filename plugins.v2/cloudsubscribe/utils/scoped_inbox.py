@@ -17,6 +17,14 @@ def safe_name(value):
             and len(value.encode("utf-8")) <= 255)
 
 
+def safe_cloud_source(value):
+    # A cloud source may exceed the local filesystem's UTF-8 byte limit.
+    return (isinstance(value, str) and bool(value.strip()) and value not in {".", ".."}
+            and "/" not in value and "\\" not in value
+            and not any(ord(c) < 32 or ord(c) == 127 for c in value)
+            and len(value.encode("utf-8")) <= 1024)
+
+
 def root_path(value):
     if not isinstance(value, str) or not value.startswith("/"):
         raise InboxRejected("Explicit cloud directory required")
@@ -75,7 +83,8 @@ def discover(reader, inbox, extensions, *, current, max_entries=3000, max_depth=
         parent, listing, depth = queue.pop()
         for item in listing:
             count += 1
-            if count > max_entries or not item.id or not safe_name(item.name):
+            if (count > max_entries or not item.id
+                    or not (safe_name(item.name) if item.is_directory else safe_cloud_source(item.name))):
                 raise InboxRejected("Unsafe or incomplete inbox listing")
             if item.is_directory:
                 if depth >= max_depth or str(item.id) in visited:

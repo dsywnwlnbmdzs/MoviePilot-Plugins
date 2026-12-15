@@ -77,8 +77,8 @@ class ScanProgress:
 # Keep the UI tail bounded, but archive every emitted event separately.
 LOG_RETENTION_SECONDS = 30 * 86400
 LOG_PAGE_SIZE = 300
-_LOG_ID = re.compile(r"([0-9]{10})-(normal|preview|apply)-[0-9a-f]{32}")
-_MODES = {"scan": {"normal"}, "naming": {"preview", "apply"}}
+_LOG_ID = re.compile(r"([0-9]{10})-(normal|preview|apply|inbox)-[0-9a-f]{32}")
+_MODES = {"scan": {"normal"}, "naming": {"preview", "apply"}, "inbox": {"inbox"}}
 
 
 def _log_dir(data_path):
@@ -125,7 +125,7 @@ class ScanLog:
             now = time() if now is None else now
             root = _log_dir(data_path)
             root.mkdir(mode=0o700, parents=True, exist_ok=True)
-            if root.is_symlink() or mode not in {"normal", "preview", "apply"}:
+            if root.is_symlink() or mode not in {"normal", "preview", "apply", "inbox"}:
                 raise OSError("invalid archive directory or mode")
             _prune_logs(root, now)
             name = f"{int(now):010d}-{mode}-{uuid4().hex}"
@@ -214,3 +214,40 @@ def log_page(data_path, scope, log_id, cursor=0, now=None):
             next_cursor = stream.tell()
         return {"events": entries, "next_cursor": next_cursor,
                 "more": len(entries) == LOG_PAGE_SIZE and next_cursor < info.st_size}
+
+
+class InboxProgress:
+    """Independent live/archived status for scheduled or manually started intake."""
+    def __init__(self, owner, counts):
+        self.owner, self.counts = owner, counts
+        self.started = time()
+        self.archive = ScanLog(owner.get_data_path(), "inbox")
+        self.tracker = ScanProgress(archive=self.archive)
+        self.message("开始整理网盘转存目录")
+
+    def _snapshot(self, status="running"):
+        from copy import deepcopy
+        return dict(status=status, started_at=self.started,
+                    elapsed_ms=max(0, int((time() - self.started) * 1000)),
+                    drives=deepcopy(self.counts), events=self.tracker.events,
+                    dropped=self.tracker.dropped, **self.archive.status())
+
+    def message(self, text):
+        self.tracker.emit(0, text, force=True)
+        self.owner._scoped_inbox_runtime = self._snapshot()
+
+    def file(self, kind, parts, target=None, reason=None):
+        self.tracker.file(kind, parts, target, reason)
+        self.owner._scoped_inbox_runtime = self._snapshot()
+
+    def finish(self, result):
+        self.tracker.emit(100, "转存目录整理结束：" + result["status"], force=True)
+        self.archive.close()
+        final = dict(self._snapshot(result["status"]), **{k: v for k, v in result.items() if k != "drives"},
+                     finished_at=time())
+        self.owner._scoped_inbox_runtime = final
+        try:
+            self.owner.save_data("scoped_inbox_last_run", final)
+        except Exception:
+            pass
+        return final
