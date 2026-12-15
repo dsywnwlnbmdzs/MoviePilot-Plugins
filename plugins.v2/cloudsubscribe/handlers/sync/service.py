@@ -395,6 +395,8 @@ class SyncHandler:
                 or "/"
         )
         self._CLOUD_MEDIA_ROOT = self._normalize_cloud_path(raw_media_root)
+        from ...utils.cloud_routing import settings as cloud_route_settings
+        self._cloud_routing = cloud_route_settings(_get_val, drive_key)
 
         if self._cloud_drive:
             self._cloud_transfer_paths.setdefault(

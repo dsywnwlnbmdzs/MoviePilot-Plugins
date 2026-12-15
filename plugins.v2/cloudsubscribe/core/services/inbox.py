@@ -257,8 +257,14 @@ def run_inbox(owner):
                             stats["unrecognized"] += 1
                             continue
                         info, target, matched, season, episode = identified
+                        from ...utils.cloud_routing import settings as cloud_route_settings
+                        drive_routing = cloud_route_settings(config.get, drive)
+                        route_kwargs = {}
+                        if drive_routing is not None or isinstance(getattr(handler, "_cloud_routing", None), dict):
+                            # The inbox scans both accounts, not necessarily the active subscription drive.
+                            route_kwargs["routing_override"] = (drive_routing, reader, str(media))
                         target_dir, target_name = handler._platform_target(
-                            str(media), target, info, candidate.item.name, season, episode)
+                            str(media), target, info, candidate.item.name, season, episode, **route_kwargs)
                         target_dir = root_path(target_dir)
                         if not target_dir.is_relative_to(media) or not safe_name(target_name):
                             raise InboxRejected("Invalid platform target")
