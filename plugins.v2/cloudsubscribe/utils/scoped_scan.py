@@ -26,6 +26,7 @@ class ScanResult:
     entries: int = 0
     limited: bool = False
     cancelled: bool = False
+    naming: dict | None = None
 
     def summary(self):
         result = asdict(self)
@@ -157,7 +158,7 @@ def write_new(root, directories, name, content, *, update_origin=False, legacy_n
 
 def scan_account(*, reader, reference, provider, key, root, cloud_root, origin, route,
                  extensions, still_current, max_entries=100000, max_directories=10000, max_depth=64,
-                 record_name=None, record_metadata=None):
+                 record_name=None, record_metadata=None, organizer=None):
     result = ScanResult()
     root = Path(root)
     account = account_root(root, provider.key, provider.playback_binding)
@@ -234,6 +235,9 @@ def scan_account(*, reader, reference, provider, key, root, cloud_root, origin, 
                 legacy_name = Path(item.name).stem + ".strm"
                 output_name = Path(item.name).stem + ".iso.strm" if iso else legacy_name
                 value = origin + path
+                if organizer is not None:
+                    organizer.add(relative, item, value)
+                    continue
                 outcome = write_new(root, (*account_parts, *relative), output_name, value,
                                     update_origin=True, legacy_name=legacy_name if iso else None)
                 setattr(result, outcome, getattr(result, outcome) + 1)
@@ -244,4 +248,7 @@ def scan_account(*, reader, reference, provider, key, root, cloud_root, origin, 
                         record_metadata(value, (item.name, getattr(item, "size", None)))
             except (OSError, ScopeError, ValueError, TypeError, UnicodeError):
                 result.invalid += 1
+    # Batch organization must not act on an incomplete cloud listing.
+    if organizer is not None and result.summary()["complete"] and still_current():
+        organizer.finish(result, still_current, record_metadata, record_name)
     return result

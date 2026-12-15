@@ -102,12 +102,22 @@ def save_names(directory, names):
         db.execute("CREATE TABLE IF NOT EXISTS names (ref TEXT PRIMARY KEY, name TEXT NOT NULL, size_bytes INTEGER)")
         if "size_bytes" not in {row[1] for row in db.execute("PRAGMA table_info(names)")}:
             db.execute("ALTER TABLE names ADD COLUMN size_bytes INTEGER")
+        if "cloud_path" not in {row[1] for row in db.execute("PRAGMA table_info(names)")}:
+            db.execute("ALTER TABLE names ADD COLUMN cloud_path TEXT")
         rows = []
         for value, observation in names.items():
-            name, size = _observation(observation)
+            cloud_path = None
+            if isinstance(observation, tuple) and len(observation) == 3:
+                name, size = _observation(observation[:2])
+                candidate = observation[2]
+                if (isinstance(candidate, str) and candidate.startswith("/") and len(candidate) <= 8192
+                        and all(safe_name(part) for part in candidate.split("/")[1:])):
+                    cloud_path = candidate
+            else:
+                name, size = _observation(observation)
             if isinstance(value, str) and safe_name(name):
-                rows.append((_digest(value), name, size))
-        db.executemany("INSERT INTO names(ref,name,size_bytes) VALUES (?,?,?) ON CONFLICT(ref) DO UPDATE SET name=excluded.name,size_bytes=COALESCE(excluded.size_bytes,names.size_bytes)", rows)
+                rows.append((_digest(value), name, size, cloud_path))
+        db.executemany("INSERT INTO names(ref,name,size_bytes,cloud_path) VALUES (?,?,?,?) ON CONFLICT(ref) DO UPDATE SET name=excluded.name,size_bytes=COALESCE(excluded.size_bytes,names.size_bytes),cloud_path=COALESCE(excluded.cloud_path,names.cloud_path)", rows)
 
 
 @contextmanager

@@ -5,7 +5,7 @@
 import copy
 import datetime
 from concurrent.futures import ThreadPoolExecutor
-from threading import Event as ThreadEvent, Lock, RLock, local
+from threading import Event as ThreadEvent, Lock, RLock, Thread, local
 from typing import Optional, Any, List, Dict, Tuple, Callable
 
 import pytz
@@ -124,6 +124,9 @@ class CloudSubscribe(_PluginBase):
     _offline_scheduler: Optional[BackgroundScheduler] = None
     _offline_scheduler_lock: RLock = RLock()
     _scoped_scan_lock = Lock()
+    _strm_naming_job_lock = Lock()
+    _strm_naming_job = None
+    _strm_naming_preview_config = None
     _offline_monitor_lock: RLock = RLock()
     # 配置属性
     _enabled: bool = False
@@ -201,6 +204,7 @@ class CloudSubscribe(_PluginBase):
     _upgrade_size_threshold: int = 1024 ** 3  # 同评分洗版的最小文件差异（字节），默认 1GB
     _local_resource_path: str = ""
     _strm_generate_enabled: bool = True
+    _strm_smart_naming_enabled: bool = False
     _nfo_scrape_enabled: bool = False
     _image_scrape_enabled: bool = False
     _strm_base_url: str = "http://172.17.0.1:9527"
@@ -885,6 +889,7 @@ class CloudSubscribe(_PluginBase):
         self._anime_pack_preferred = bool(config.get("anime_pack_preferred", True))
         self._offline_timeout = max(10, min(int(config.get("offline_timeout", 30) or 30), 1440))
         self._strm_generate_enabled = bool(config.get("strm_generate_enabled", True))
+        self._strm_smart_naming_enabled = config.get("strm_smart_naming_enabled") is True
         self._nfo_scrape_enabled = bool(config.get("nfo_scrape_enabled", False))
         self._image_scrape_enabled = bool(config.get("image_scrape_enabled", False))
         self._strm_base_url = str(config.get("strm_base_url", "http://172.17.0.1:9527")).strip().rstrip("/")
@@ -946,11 +951,49 @@ class CloudSubscribe(_PluginBase):
         from .core.services.inbox import run_inbox
         return run_inbox(self)
 
-    def run_scoped_strm_scan(self) -> dict:
-        """Scan all explicitly configured cloud media roots without mutating the cloud."""
+    def api_strm_naming_status(self) -> dict:
+        with self._strm_naming_job_lock:
+            return {"success": True, "data": copy.deepcopy(self._strm_naming_job or {"status": "idle"})}
+
+    def api_strm_naming_start(self, action: str = "preview") -> dict:
+        """Authenticated, explicit inventory preview or local-only reconciliation."""
+        if action not in {"preview", "apply"}:
+            return {"success": False, "message": "未知整理操作"}
+        from .utils.account_strm import enabled as scoped_enabled
+        if not scoped_enabled() or not self._enabled or not self._strm_smart_naming_enabled:
+            return {"success": False, "message": "请先保存并启用 STRM 智能命名"}
+        with self._strm_naming_job_lock:
+            old = self._strm_naming_job or {}
+            if old.get("status") == "running":
+                return {"success": False, "message": "存量整理任务正在运行"}
+            if action == "apply" and (old.get("action") != "preview" or old.get("status") != "done"
+                                      or self._strm_naming_preview_config != self._applied_config):
+                return {"success": False, "message": "请先重新预览当前配置"}
+            config = copy.deepcopy(self._applied_config)
+            self._strm_naming_job = {"status": "running", "action": action}
+            def run():
+                try:
+                    result = self.run_scoped_strm_scan(naming_mode=action)
+                except Exception as error:
+                    logger.warning(f"STRM naming failed: {type(error).__name__}")
+                    result = {"status": "failed", "drives": {}}
+                with self._strm_naming_job_lock:
+                    self._strm_naming_job = {"status": "done", "action": action, "result": result}
+                    if action == "preview" and result.get("status") in {"complete", "partial"}:
+                        self._strm_naming_preview_config = config
+                    else:
+                        self._strm_naming_preview_config = None
+            Thread(target=run, name="cloudsubscribe-strm-naming", daemon=True).start()
+            return {"success": True, "data": copy.deepcopy(self._strm_naming_job)}
+
+    def run_scoped_strm_scan(self, naming_mode="normal") -> dict:
+        """Scan verified cloud roots and reconcile only local STRMs."""
         from .core.cloud import CloudDriveCapability
         from .utils.account_strm import enabled as scoped_enabled, DRIVE_NAMES, playback_origin
         from .utils.scoped_scan import scan_account
+        from .utils.smart_strm import Organizer
+        from .core.services.strm_naming import Recognizer
+        from .core.services.runtime import sync_lock
         from .core.api.media_view import save_names
         from .utils.strm import StrmGenerator
 
@@ -960,13 +1003,26 @@ class CloudSubscribe(_PluginBase):
         listener = getattr(self, "_strm_proxy_server", None)
         if stop_event is None or stop_event.is_set() or not listener or not listener.running:
             return {"status": "listener_unavailable", "drives": {}}
+        if naming_mode not in {"normal", "preview", "apply"}:
+            return {"status": "invalid", "drives": {}}
+        if not sync_lock.acquire(blocking=False):
+            return {"status": "busy", "drives": {}}
         if not self._scoped_scan_lock.acquire(blocking=False):
+            sync_lock.release()
             return {"status": "busy", "drives": {}}
         results = {}
         try:
             config = copy.deepcopy(self._applied_config or {})
             registry = self._cloud_drive_registry
             key = self._scoped_strm_key
+            smart = config.get("strm_smart_naming_enabled") is True
+            if naming_mode != "normal" and not smart:
+                return {"status": "disabled", "drives": {}}
+            if naming_mode == "apply" and (
+                    (self._sync_handler and self._sync_handler.get_pending_finalize_tasks())
+                    or (self._cross_transfer_manager and self._cross_transfer_manager.list(active_only=True))):
+                return {"status": "native_tasks_pending", "drives": {}}
+            recognizer = Recognizer(self.chain) if smart else None
             if not config.get("strm_proxy_enabled") or not config.get("strm_generate_enabled", True):
                 return {"status": "disabled", "drives": {}}
             port = int(config.get("strm_proxy_port", 0) or 0)
@@ -1007,27 +1063,32 @@ class CloudSubscribe(_PluginBase):
 
                 try:
                     names = {}
+                    organizer = Organizer(local_root, provider, key, route, recognize=recognizer,
+                                          mode=naming_mode, cloud_root=cloud_root)
                     result = scan_account(
                         reader=provider.require(CloudDriveCapability.DIRECTORY_READ),
                         reference=provider.require(CloudDriveCapability.PLAYBACK_REFERENCE),
                         provider=provider, key=key, root=local_root, cloud_root=cloud_root,
                         origin=origin, route=route, extensions=extensions, still_current=current,
-                        record_metadata=names.__setitem__,
+                        record_metadata=names.__setitem__, organizer=organizer,
                     )
-                    try:
-                        save_names(self.get_data_path(), names)
-                    except Exception as error:
-                        logger.warning(f"STRM filename index update failed: {type(error).__name__}")
+                    if naming_mode != "preview":
+                        try:
+                            save_names(self.get_data_path(), names)
+                        except Exception as error:
+                            logger.warning(f"STRM filename index update failed: {type(error).__name__}")
                     results[drive] = result.summary()
-                    logger.info(f"分盘 STRM 扫描：{drive} {results[drive]}")
+                    log_summary = {k: v for k, v in results[drive].items() if k != "naming"}
+                    logger.info(f"分盘 STRM 扫描：{drive} {log_summary}")
                 except Exception as error:
                     results[drive] = {"status": "failed", "error_type": type(error).__name__}
                     logger.warning(f"分盘 STRM 扫描失败：{drive} ({type(error).__name__})")
             complete = bool(results) and all(value.get("complete") is True or value.get("status") == "not_connected"
                                             for value in results.values())
             from .core.services.inbox import refresh_scanned_emby
-            refreshed = refresh_scanned_emby(self, any(value.get("created", 0) or value.get("updated", 0)
-                                                        for value in results.values()))
+            refreshed = ("preview" if naming_mode == "preview" else
+                         refresh_scanned_emby(self, any(value.get("created", 0) or value.get("updated", 0)
+                                                       for value in results.values())))
             return {"status": "complete" if complete and any(value.get("complete") for value in results.values())
                     else "partial", "drives": results, "emby_refresh": refreshed}
         except Exception as error:
@@ -1035,6 +1096,7 @@ class CloudSubscribe(_PluginBase):
             return {"status": "failed", "drives": results}
         finally:
             self._scoped_scan_lock.release()
+            sync_lock.release()
 
     def _sync_strm_proxy_server(self) -> None:
         """按配置启动/停止播放代理监听（端口 0 表示仅使用插件路由）。"""

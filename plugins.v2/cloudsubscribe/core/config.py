@@ -157,6 +157,7 @@ class UIConfig:
             "anime_pack_preferred": True,
             "offline_timeout": 30,
             "strm_generate_enabled": True,
+            "strm_smart_naming_enabled": False,
             "nfo_scrape_enabled": False,
             "image_scrape_enabled": False,
             "strm_base_url": "http://172.17.0.1:9527",

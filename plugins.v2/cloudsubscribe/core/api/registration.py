@@ -92,6 +92,20 @@ class MoviePilotRegistration(OwnerDelegator):
                 "auth": "apikey",
             },
             {
+                "path": "/strm/naming/status",
+                "endpoint": self.api_strm_naming_status,
+                "methods": ["GET"],
+                "auth": "bear",
+                "summary": "读取 STRM 存量整理状态",
+            },
+            {
+                "path": "/strm/naming/start",
+                "endpoint": self.api_strm_naming_start,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "预览或执行本地 STRM 存量整理",
+            },
+            {
                 "path": "/strm/port_check",
                 "endpoint": self.api_strm_port_check,
                 "methods": ["GET"],
