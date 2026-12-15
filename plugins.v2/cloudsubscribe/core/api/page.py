@@ -482,6 +482,7 @@ class PageApi(OwnerDelegator):
                         getattr(self, "_enable_cloud_upgrade", False)
                     ),
                     "strm_variables": self._strm_variables(),
+                    "strm_smart_naming_supported": scoped_enabled(),
                     "strm_proxy_template": StrmGenerator.proxy_template(
                         self._strm_proxy_identifier(), self._strm_proxy_route()
                     ),

@@ -316,6 +316,22 @@ export function createTransferSection(options) {
             show: enabled("strm_generate_enabled"),
           },
           {
+            key: "strm_smart_naming_enabled",
+            type: "switch",
+            label: "STRM 智能命名",
+            hint: "只规范本地媒体路径：中文名 英文名 (年份)，BT/PT 点分文件名，ISO 保留 .iso.strm。不修改网盘文件。",
+            cols: 6,
+            default: false,
+            show: (config) => options.strm_smart_naming_supported && config.strm_generate_enabled,
+          },
+          {
+            key: "strm_naming_panel",
+            type: "strm-naming",
+            label: "存量 STRM 整理",
+            cols: 12,
+            show: (config) => options.strm_smart_naming_supported && config.strm_generate_enabled,
+          },
+          {
             key: "nfo_scrape_enabled",
             type: "switch",
             label: "刮削生成 NFO",

@@ -148,6 +148,10 @@
                         • {{ line }}
                       </div>
                     </v-alert>
+                    <StrmNamingPanel
+                      v-else-if="field.type === 'strm-naming'"
+                      :api="namingApi"
+                      :enabled="config.strm_smart_naming_enabled === true" />
                     <div v-else-if="field.type === 'media-library-webhook'" class="media-library-webhook">
                       <v-alert
                         v-if="!(field.items || []).length"
@@ -595,6 +599,7 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue"
 import AccountInfo from "./AccountInfo.vue"
+import StrmNamingPanel from "./StrmNamingPanel.vue"
 import CheckinTimeline from "./CheckinTimeline.vue"
 import RegionMediaMapField from "./RegionMediaMapField.vue"
 import MultiSelectDialogField from "./MultiSelectDialogField.vue"
@@ -605,6 +610,7 @@ const props = defineProps({
   config: { type: Object, required: true },
   options: { type: Object, default: () => ({}) },
   api: { type: [Object, Function], required: true },
+  namingApi: { type: Object, default: null },
   refreshingAccounts: { type: Array, default: () => [] },
   testingSource: { type: String, default: "" },
   testingAutoSubscribe: { type: String, default: "" },
@@ -715,7 +721,7 @@ const canResetCurrentSubtab = computed(() => {
   if (!activeSubtab.value) return false
   if (isSearchSection.value && activeSubtab.value === "common") return false
   return visibleGroups.value.some((g) =>
-    (g.fields || []).some((f) => f.key && !["account", "test-source", "hdhive-oauth"].includes(f.type)),
+    (g.fields || []).some((f) => f.key && !["account", "test-source", "hdhive-oauth", "strm-naming"].includes(f.type)),
   )
 })
 
@@ -728,7 +734,7 @@ function executeResetSubtab() {
   const fieldsToReset = []
   visibleGroups.value.forEach((group) => {
     ;(group.fields || []).forEach((field) => {
-      if (field.key && !["account", "test-source", "hdhive-oauth"].includes(field.type)) {
+      if (field.key && !["account", "test-source", "hdhive-oauth", "strm-naming"].includes(field.type)) {
         fieldsToReset.push(field)
       }
     })

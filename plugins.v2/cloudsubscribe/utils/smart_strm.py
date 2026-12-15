@@ -204,19 +204,21 @@ def sidecar_pairs(old, new, names):
 
 class Organizer:
     """One account-scoped inventory and batch plan; no cloud mutation methods."""
-    def __init__(self, root, provider, key, route, *, recognize=None, mode="normal", cloud_root=None, max_entries=200000):
+    def __init__(self, root, provider, key, route, *, recognize=None, mode="normal", cloud_root=None, progress=None, max_entries=200000):
         self.root = Path(root)
         self.provider, self.key, self.route = provider, key, route
         self.account = account_root(self.root, provider.key, provider.playback_binding).name
         self.recognize, self.mode = recognize, mode
         self.cloud_root = cloud_root
+        self.progress = progress
         self.entries = []
         self.index = defaultdict(list)
         self.occupied = set()
         self.directory_names = {}
         self.max_entries = max_entries
         self.stats = {"planned": 0, "renamed": 0, "unrecognized": 0, "sidecars": 0,
-                      "shared_metadata": 0, "conflicts": 0, "examples": []}
+                      "shared_metadata": 0, "shared_pending": 0, "conflicts": 0,
+                      "examples": [], "pending_examples": []}
 
     def identity(self, content):
         try:
@@ -337,7 +339,10 @@ class Organizer:
     def finish(self, result, current, record_metadata=None, record_name=None):
         self.load()
         seen, shared, moved_sources = set(), defaultdict(set), defaultdict(set)
-        for relative, item, value in sorted(self.entries, key=lambda row: (row[0], row[1].name)):
+        rows = sorted(self.entries, key=lambda row: (row[0], row[1].name))
+        for index, (relative, item, value) in enumerate(rows, 1):
+            if self.progress and (index == 1 or index % 10 == 0 or index == len(rows)):
+                self.progress(index, len(rows))
             if not current():
                 result.cancelled = True
                 break
@@ -363,6 +368,9 @@ class Organizer:
                     desired = None
                 if desired is None:
                     self.stats["unrecognized"] += 1
+                    if len(self.stats["pending_examples"]) < 60:
+                        self.stats["pending_examples"].append("/".join(old) if old else
+                            "/".join((self.account, *relative, item.name)))
             if desired:
                 target = (self.account, *desired)
             elif old:
@@ -396,10 +404,14 @@ class Organizer:
             if self.mode == "preview":
                 self.occupied.add(target)
                 self.occupied.update((*target[:-1], b) for _, b in companions)
+                self.stats["sidecars"] += sum(1 for a, b in companions if old[:-1] != target[:-1] or a != b)
                 result.updated += int(moving)
                 result.created += int(old is None)
                 result.unchanged += int(old == target)
                 continue
+            if not current():
+                result.cancelled = True
+                break
             try:
                 if moving:
                     if not self._move(old, target, value, companions):
@@ -437,6 +449,9 @@ class Organizer:
                 self.stats["conflicts"] += 1
         if self.mode != "preview":
             for old, targets in shared.items():
+                if not current():
+                    result.cancelled = True
+                    break
                 # Do not associate shared artwork with an unrelated title in
                 # a mixed source directory. All local STRMs below this
                 # directory must have moved together to the same new scope.
@@ -447,6 +462,8 @@ class Organizer:
                         self._copy_shared(old, next(iter(targets)))
                     except (OSError, ScopeError):
                         self.stats["conflicts"] += 1
+                elif any(_SHARED.fullmatch(name) for name in self.directory_names.get(old, ())):
+                    self.stats["shared_pending"] += 1
         result.naming = self.stats
 
 

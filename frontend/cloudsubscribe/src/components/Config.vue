@@ -180,6 +180,7 @@
                   :config="config"
                   :options="options"
                   :api="api"
+                  :naming-api="pluginApi.config"
                   :refreshing-accounts="refreshingAccounts"
                   :testing-source="testingSource"
                   :testing-auto-subscribe="testingAutoSubscribe"

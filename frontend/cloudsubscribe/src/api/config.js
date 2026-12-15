@@ -13,6 +13,12 @@ export function createConfigApi(client) {
     save(payload) {
       return client.post("config/save", payload)
     },
+    strmNamingStatus() {
+      return client.get("strm/naming/status")
+    },
+    strmNamingStart(action) {
+      return client.post(`strm/naming/start${buildQuery({ action })}`, {})
+    },
     portCheck(port) {
       return client.get(`strm/port_check${buildQuery({ port })}`)
     },

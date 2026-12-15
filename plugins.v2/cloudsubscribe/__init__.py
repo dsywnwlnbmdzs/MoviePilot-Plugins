@@ -1063,8 +1063,16 @@ class CloudSubscribe(_PluginBase):
 
                 try:
                     names = {}
+                    def progress(done, total):
+                        if naming_mode != "normal":
+                            with self._strm_naming_job_lock:
+                                self._strm_naming_job.update({"drive": drive, "phase": "naming",
+                                                              "done": done, "total": total})
+                    if naming_mode != "normal":
+                        with self._strm_naming_job_lock:
+                            self._strm_naming_job.update({"drive": drive, "phase": "inventory", "done": 0, "total": 0})
                     organizer = Organizer(local_root, provider, key, route, recognize=recognizer,
-                                          mode=naming_mode, cloud_root=cloud_root)
+                                          mode=naming_mode, cloud_root=cloud_root, progress=progress)
                     result = scan_account(
                         reader=provider.require(CloudDriveCapability.DIRECTORY_READ),
                         reference=provider.require(CloudDriveCapability.PLAYBACK_REFERENCE),
