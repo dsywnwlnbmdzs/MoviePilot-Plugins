@@ -64,6 +64,10 @@ class UIConfig:
             "webhook_method": "POST",
             "webhook_timeout": 10,
             "cron": "30 2,10,18 * * *",
+            "scheduled_subscribe_enabled": True,
+            "subscribe_release_gate_enabled": True,
+            "subscribe_cooldown_enabled": True,
+            "subscribe_cooldown_hours": 3,
             "auto_subscribe_enabled": False,
             "auto_subscribe_onlyonce": False,
             "auto_subscribe_cron": "0 8 * * *",
@@ -224,6 +228,8 @@ class UIConfig:
             "anime_pack_preferred": True,
             "offline_timeout": 30,
         }
+        from ..utils.scoped_reconcile import scan_defaults
+        config.update(scan_defaults())
         try:
             dynamic_defaults = cls.collect_definitions_defaults()
             for key, val in dynamic_defaults.items():
@@ -241,7 +247,7 @@ class UIConfig:
         try:
             from ..drive.scanner import DriverRegistry
             for driver_cls in DriverRegistry.get_definitions():
-                for group in driver_cls.get_config_groups():
+                for group in DriverRegistry.config_groups(driver_cls):
                     for field in group.fields:
                         cls._extract_field_default(defaults, field)
         except Exception as error:
@@ -403,8 +409,12 @@ class UIConfig:
         if not isinstance(target, dict):
             return {}
         import re
+        from ..utils.cloud_routing import validate_config as validate_cloud_routing
+        validate_cloud_routing(target)
         from ..utils.scoped_inbox import inbox_interval
         target["auto_inbox_interval_minutes"] = inbox_interval(target.get("auto_inbox_interval_minutes"))
+        from ..utils.subscription_schedule import cooldown_hours
+        target["subscribe_cooldown_hours"] = cooldown_hours(target.get("subscribe_cooldown_hours", 3))
         current_year = datetime.datetime.now().year
         current_month = datetime.datetime.now().month
 

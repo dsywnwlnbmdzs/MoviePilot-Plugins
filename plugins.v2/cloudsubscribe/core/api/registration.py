@@ -62,8 +62,35 @@ class MoviePilotRegistration(OwnerDelegator):
     def get_page(self) -> Optional[List[dict]]:
         return None
 
+    def api_run_scoped_strm_scan(self) -> dict:
+        result = self.run_scoped_strm_scan()
+        return {"success": result.get("status") in {"complete", "partial"}, "data": result,
+                "message": "STRM 扫描结束" if result.get("status") == "complete" else "请检查扫描状态"}
+
+    def api_get_scoped_scan_status(self) -> dict:
+        return {"success": True, "data": self.get_scoped_scan_status()}
+
+    def api_run_scoped_inbox(self) -> dict:
+        result = self.run_scoped_inbox_scan()
+        return {"success": result.get("status") == "complete", "data": result,
+                "message": "中转目录整理结束" if result.get("status") == "complete" else "请检查整理状态"}
+
     def get_api(self) -> List[Dict[str, Any]]:
+        from ...utils.account_strm import enabled as scoped_enabled
+        maintenance = []
+        if scoped_enabled():
+            from app.api.dependencies.auth import get_current_active_superuser
+            maintenance.append({"path": "/strm/status", "endpoint": self.api_get_scoped_scan_status,
+                                "methods": ["GET"], "auth": "bear", "summary": "查询 STRM 扫描状态",
+                                "dependencies": [Depends(get_current_active_superuser)]})
+            for path, endpoint, summary in (
+                    ("/strm/scan", self.api_run_scoped_strm_scan, "立即扫描并按已保存设置整理 STRM"),
+                    ("/inbox/run", self.api_run_scoped_inbox, "立即整理网盘中转目录")):
+                maintenance.append({"path": path, "endpoint": endpoint, "methods": ["POST"],
+                                    "auth": "bear", "summary": summary,
+                                    "dependencies": [Depends(get_current_active_superuser)]})
         return [
+            *maintenance,
             {
                 "path": "/auto_subscribe/run",
                 "endpoint": self.api_run_auto_subscribe,
@@ -638,6 +665,11 @@ class MoviePilotRegistration(OwnerDelegator):
             },
         ]
 
+    def run_scheduled_subscribe_search(self, progress_callback=None) -> bool:
+        if not self._enabled or (self._applied_config or {}).get("scheduled_subscribe_enabled", True) is not True:
+            return True
+        return self.sync_subscribes(progress_callback=progress_callback, scheduled_search=True)
+
     def get_service(self) -> List[Dict[str, Any]]:
         if not self._enabled:
             return []
@@ -654,8 +686,10 @@ class MoviePilotRegistration(OwnerDelegator):
                     "func": self.run_scoped_inbox_scan,
                     "kwargs": {},
                 })
-            cron = os.getenv("CS_STRM_SCAN_CRON", "").strip()
-            if cron:
+            from ...utils.scoped_reconcile import scan_policy
+            policy = scan_policy(self._applied_config or {})
+            cron = str(policy["scoped_strm_scan_cron"] or "").strip()
+            if policy["scoped_strm_scan_enabled"] is True and cron:
                 if self._cron_is_valid(cron):
                     services.append({
                         "id": "CloudSubscribe_ScopedStrmScan",
@@ -666,15 +700,14 @@ class MoviePilotRegistration(OwnerDelegator):
                     })
                 else:
                     logger.warning("分盘 STRM 扫描计划无效，未注册任务")
-            if os.getenv("CS_STRM_SCAN_ON_START", "") == "1":
+            gate = self._owner.__dict__.get("_scoped_startup_gate")
+            startup_at = gate.scheduled(policy["scoped_strm_scan_on_start"] is True) if gate else None
+            if startup_at is not None:
                 services.append({
                     "id": "CloudSubscribe_ScopedStrmInitialScan",
                     "name": "分盘 STRM 启动扫描",
-                    "trigger": DateTrigger(run_date=(
-                        datetime.datetime.now(tz=pytz.timezone(settings.TZ))
-                        + datetime.timedelta(seconds=20)
-                    )),
-                    "func": self.run_scoped_strm_scan,
+                    "trigger": DateTrigger(run_date=startup_at),
+                    "func": self.run_scoped_startup_scan,
                     "kwargs": {},
                 })
 
@@ -690,32 +723,33 @@ class MoviePilotRegistration(OwnerDelegator):
                 "kwargs": {},
             })
 
-        if self._cron and self._cron_is_valid(self._cron):
-            try:
-                services.append({
-                    "id": "CloudSubscribe",
-                    "name": "网盘订阅助手服务",
-                    "trigger": CronTrigger.from_crontab(self._cron),
-                    "func": self.sync_subscribes,
-                    "kwargs": {}
-                })
-            except Exception as e:
-                logger.warning(f"Cron 表达式无效：{self._cron}，将回退默认 0 18-23 * * *。错误：{e}")
+        if (self._applied_config or {}).get("scheduled_subscribe_enabled", True) is True:
+            if self._cron and self._cron_is_valid(self._cron):
+                try:
+                    services.append({
+                        "id": "CloudSubscribe",
+                        "name": "网盘订阅助手服务",
+                        "trigger": CronTrigger.from_crontab(self._cron),
+                        "func": self.run_scheduled_subscribe_search,
+                        "kwargs": {}
+                    })
+                except Exception as e:
+                    logger.warning(f"Cron 表达式无效：{self._cron}，将回退默认 0 18-23 * * *。错误：{e}")
+                    services.append({
+                        "id": "CloudSubscribe",
+                        "name": "网盘订阅助手服务",
+                        "trigger": CronTrigger.from_crontab("0 18-23 * * *"),
+                        "func": self.run_scheduled_subscribe_search,
+                        "kwargs": {}
+                    })
+            else:
                 services.append({
                     "id": "CloudSubscribe",
                     "name": "网盘订阅助手服务",
                     "trigger": CronTrigger.from_crontab("0 18-23 * * *"),
-                    "func": self.sync_subscribes,
+                    "func": self.run_scheduled_subscribe_search,
                     "kwargs": {}
                 })
-        else:
-            services.append({
-                "id": "CloudSubscribe",
-                "name": "网盘订阅助手服务",
-                "trigger": CronTrigger.from_crontab("0 18-23 * * *"),
-                "func": self.sync_subscribes,
-                "kwargs": {}
-            })
 
         services.append({
             "id": "CloudSubscribe_TakeoverInstall",
