@@ -16,6 +16,7 @@ from app.schemas.types import MediaType
 
 from .media import tmdb_id_of
 from ..utils.account_strm import enabled as scoped_enabled, playback_origin
+from ..utils.bt_naming import DEFAULT_INBOX_PROMPT, normalize_inbox_prompt
 
 DEFAULT_AUTO_SUBSCRIBE_USERNAME = "网盘订阅助手"
 
@@ -152,6 +153,7 @@ class UIConfig:
             "organize_after_transfer": True,
             "auto_inbox_enabled": False,
             "auto_inbox_ai_naming": False,
+            "auto_inbox_ai_prompt": DEFAULT_INBOX_PROMPT,
             "auto_inbox_interval_minutes": 5,
             "organize_subtitles": True,
             "subtitle_traditional_to_simplified": False,
@@ -415,6 +417,7 @@ class UIConfig:
         from ..utils.scoped_inbox import inbox_interval
         target["auto_inbox_interval_minutes"] = inbox_interval(target.get("auto_inbox_interval_minutes"))
         target["auto_inbox_ai_naming"] = target.get("auto_inbox_ai_naming") is True
+        target["auto_inbox_ai_prompt"] = normalize_inbox_prompt(target.get("auto_inbox_ai_prompt"))
         from ..utils.subscription_schedule import cooldown_hours
         target["subscribe_cooldown_hours"] = cooldown_hours(target.get("subscribe_cooldown_hours", 3))
         current_year = datetime.datetime.now().year

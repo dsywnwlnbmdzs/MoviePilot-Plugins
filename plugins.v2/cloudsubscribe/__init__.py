@@ -629,7 +629,8 @@ class CloudSubscribe(_PluginBase):
             "p115_media_path", "quark_media_path", "cloud_drive",
             "scoped_strm_scan_enabled", "scoped_strm_scan_cron", "scoped_strm_scan_on_start",
             "strm_proxy_enabled", "strm_generate_enabled", "local_resource_path", "strm_base_url",
-            "auto_inbox_enabled", "auto_inbox_interval_minutes", "auto_inbox_ai_naming", "organize_after_transfer", "p115_transfer_path", "quark_transfer_path",
+            "auto_inbox_enabled", "auto_inbox_interval_minutes", "auto_inbox_ai_naming",
+            "auto_inbox_ai_prompt", "organize_after_transfer", "p115_transfer_path", "quark_transfer_path",
         }
         try:
             from .core.checkin_manager import get_checkin_definitions

@@ -790,6 +790,7 @@ const qrVisible = ref(false),
   messageVisible = ref(false)
 const options = reactive({
   scopedStrmEnabled: false,
+  inboxNamingDefaultPrompt: null,
   sections: [],
   subscribes: [],
   mediaservers: [],
@@ -954,6 +955,9 @@ const sourceTest = reactive({
 function applyOptions(data) {
   applyDisplayCatalog(data)
   if ("scoped_strm_enabled" in data) options.scopedStrmEnabled = data.scoped_strm_enabled === true
+  if (typeof data.defaults?.auto_inbox_ai_prompt === "string") {
+    options.inboxNamingDefaultPrompt = data.defaults.auto_inbox_ai_prompt
+  }
   Object.entries(data.defaults || {}).forEach(([key, value]) => {
     if (!(key in config)) config[key] = value
   })

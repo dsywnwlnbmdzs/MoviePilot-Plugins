@@ -376,6 +376,11 @@
                       :class="{ 'config-textarea--mono': Boolean(field.monospace) }"
                       auto-grow
                       :rows="Number(field.rows) || 2"
+                      :max-rows="field.maxRows"
+                      :counter="field.maxLength || false"
+                      :maxlength="field.maxLength"
+                      :append-inner-icon="field.restoreDefault && typeof field.default === 'string' ? 'mdi-restore' : undefined"
+                      @click:append-inner="field.restoreDefault && typeof field.default === 'string' && (config[field.key] = field.default)"
                       density="compact"
                       variant="outlined"
                       hide-details="auto" />

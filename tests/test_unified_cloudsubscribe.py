@@ -48,6 +48,19 @@ class UnifiedContracts(unittest.TestCase):
             self.assertIn(route, api)
             self.assertIn('"/' + route + '"', registration)
 
+    def test_inbox_custom_prompt_config_wiring(self):
+        cfg = (PLUGIN / "core/config.py").read_text(encoding="utf-8")
+        inbox = (PLUGIN / "core/services/inbox.py").read_text(encoding="utf-8")
+        naming = (PLUGIN / "core/services/inbox_naming.py").read_text(encoding="utf-8")
+        fields = (ROOT / "frontend/cloudsubscribe/src/config/fields/transfer.js").read_text(encoding="utf-8")
+        self.assertIn('"auto_inbox_ai_prompt": DEFAULT_INBOX_PROMPT', cfg)
+        self.assertIn('normalize_inbox_prompt(target.get("auto_inbox_ai_prompt"))', cfg)
+        self.assertIn('InboxNamer(config.get("auto_inbox_ai_prompt"))', inbox)
+        self.assertIn('system = inbox_system_prompt(prompt)', naming)
+        self.assertIn('self._request(source, tags, notes, self.prompt)', naming)
+        self.assertIn('key: "auto_inbox_ai_prompt"', fields)
+        self.assertIn('config.auto_inbox_enabled && config.auto_inbox_ai_naming', fields)
+
     def test_naming_preview_never_enables_cleanup(self):
         source = (PLUGIN / "__init__.py").read_text(encoding="utf-8")
         self.assertIn('cleanup = naming_mode == "normal" and config.get("scoped_strm_cleanup_enabled") is True', source)
