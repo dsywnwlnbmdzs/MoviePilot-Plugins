@@ -170,14 +170,14 @@ def _recheck_candidate_ids(reader, reference, root_identity, candidate_ids, stil
 
 def reconcile_local(*, reader, reference, provider, key, root, cloud_root, root_identity,
                     origin, route, live_urls, still_current, verify_account,
-                    cleanup_baseline=None, scan_started_ns=None,
+                    cleanup_baseline=None, scan_started_ns=None, delete_confirmed=False,
                     max_entries=MAX_LOCAL_ENTRIES, max_quarantine=MAX_QUARANTINE):
-    """Only call after a complete add-only scan. Recheck cloud parent and account.
+    """Recheck the full remote inventory, parent and account before local cleanup.
 
-    No provider mutation. Move exact signed local files into a private non-media
-    quarantine on the same mount, never overwriting or deleting their contents.
+    Only explicit cleanup may unlink verified stale pointers. Default callers
+    retain the original recoverable quarantine behavior. No cloud mutations.
     """
-    report = {'status': 'unchanged', 'candidates': 0, 'quarantined': 0, 'skipped': 0}
+    report = {'status': 'unchanged', 'candidates': 0, 'deleted': 0, 'quarantined': 0, 'skipped': 0}
     drive, tag = provider.key, provider.playback_binding
     source = PurePosixPath(cloud_root)
     if (drive not in DRIVE_NAMES or not root_identity or not Path(root).is_absolute()
@@ -207,6 +207,9 @@ def reconcile_local(*, reader, reference, provider, key, root, cloud_root, root_
         os.close(fd)
         entries = 0
         live = {_signed_id(str(url).encode("utf-8"), key, origin, route, drive, tag) for url in live_urls}
+        if None in live:
+            report['status'] = 'invalid_scope'
+            return report
         for path, directories, files, fd in os.fwalk(drive_name, topdown=True, onerror=_raise_walk_error,
                                                      follow_symlinks=False, dir_fd=rootfd):
             if not still_current():
@@ -221,7 +224,7 @@ def reconcile_local(*, reader, reference, provider, key, root, cloud_root, root_
             for name in files:
                 if not safe_name(name) or Path(name).suffix.lower() != '.strm':
                     continue
-                if len((name + '.removed').encode('utf-8')) > 255:
+                if not delete_confirmed and len((name + '.removed').encode('utf-8')) > 255:
                     report['skipped'] += 1
                     continue
                 before = cleanup_baseline.get((relative, name))
@@ -295,6 +298,31 @@ def reconcile_local(*, reader, reference, provider, key, root, cloud_root, root_
             return report
         if not still_current() or not verify_account():
             report['status'] = 'account_unverified'
+            return report
+        if delete_confirmed is True:
+            for relative, name, snapshot in ready:
+                if not still_current():
+                    report['status'] = 'cancelled'
+                    return report
+                try:
+                    src = _directory(rootfd, relative)
+                    try:
+                        # The complete remote recheck may take minutes. Re-open
+                        # every component without symlinks and compare the
+                        # pre-scan identity and bytes immediately before unlink.
+                        if not still_current() or _read(src, name) != snapshot:
+                            report['skipped'] += 1
+                            continue
+                        os.unlink(name, dir_fd=src)
+                        report['deleted'] += 1
+                        os.fsync(src)
+                    finally:
+                        os.close(src)
+                except OSError:
+                    report['status'] = 'local_error'
+                    return report
+            if report['deleted']:
+                report['status'] = 'deleted'
             return report
         # A new random private batch directory makes the rename non-overwriting.
         qfd = _directory(rootfd, ('.cloudsubscribe-quarantine', drive_name), create=True)

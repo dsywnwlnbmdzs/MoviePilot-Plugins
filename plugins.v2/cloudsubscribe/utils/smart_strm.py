@@ -407,6 +407,38 @@ class Organizer:
                 "indexed": verified is not None,
             })
 
+    def _collapse_iso_pair(self, paths, value, current):
+        """Remove only X.strm beside a verified X.iso.strm of the same signed ISO."""
+        if len(paths) != 2:
+            return None
+        legacy, keep = sorted(paths, key=lambda p: len(p[-1]))
+        if (legacy[:-1] != keep[:-1] or not legacy[-1].endswith(".strm")
+                or keep[-1] != legacy[-1][:-5] + ".iso.strm"):
+            return None
+        payload = value.encode("utf-8")
+        try:
+            with directory_fd(self.root, keep[:-1]) as fd:
+                previous = read_local(fd, legacy[-1])
+                canonical = read_local(fd, keep[-1])
+                if (not previous or not canonical or not same_signed_reference(previous, payload)
+                        or not same_signed_reference(canonical, payload) or not current()):
+                    return None
+                # Upgrade a canonical filename that still carries a legacy playback URL.
+                if canonical != payload:
+                    if write_new(self.root, keep[:-1], keep[-1], value, update_origin=True) not in (
+                            "updated", "unchanged"):
+                        return None
+                if (not current() or read_local(fd, keep[-1]) != payload
+                        or read_local(fd, legacy[-1]) != previous):
+                    return None
+                os.unlink(legacy[-1], dir_fd=fd)
+        except (OSError, ScopeError):
+            return None
+        self.occupied.discard(legacy)
+        self.directory_names[keep[:-1]] = tuple(
+            name for name in self.directory_names[keep[:-1]] if name != legacy[-1])
+        return keep
+
     def finish(self, result, current, record_metadata=None, record_name=None, *, sync_paths=False):
         self.load()
         seen, shared, moved_sources = set(), defaultdict(set), defaultdict(set)
@@ -443,12 +475,18 @@ class Organizer:
                 # Multiple cloud locations cannot establish a unique inventory row.
                 self._conflict(result, "duplicate_reference", relative, item, value)
                 continue
+            iso = Path(item.name).suffix.lower() == ".iso"
+            collapsed = None
+            if iso and sync_paths and len(old_paths) == 2 and self.mode == "normal":
+                collapsed = self._collapse_iso_pair(old_paths, value, current)
+                if collapsed:
+                    result.iso_legacy_removed += 1
+                    self.index[identity] = old_paths = [collapsed]
             if len(old_paths) > 1:
                 self._conflict(result, "duplicate_reference", relative, item, value, old_paths,
                                record_metadata=record_metadata, record_name=record_name)
                 continue
             old = old_paths[0] if old_paths else None
-            iso = Path(item.name).suffix.lower() == ".iso"
             desired = None
             recognized = None
             if self.recognize and (not old or self.mode in {"preview", "apply"}):
@@ -525,7 +563,7 @@ class Organizer:
                         shared[old[:-2]].add(target[:-2])
                         moved_sources[old[:-2]].add(old)
                 outcome = write_new(self.root, target[:-1], target[-1], value, update_origin=True)
-                if moving and outcome == "unchanged":
+                if (moving or collapsed) and outcome == "unchanged":
                     outcome = "updated"
                 if moving and outcome == "conflicts":
                     # The old valid URL was moved intact. Count the path

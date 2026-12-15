@@ -18,6 +18,8 @@ class ScanResult:
     created: int = 0
     unchanged: int = 0
     updated: int = 0
+    iso_legacy_removed: int = 0
+    cloud_complete: bool = False
     conflicts: int = 0
     invalid: int = 0
     read_failed: int = 0
@@ -36,6 +38,14 @@ class ScanResult:
         result = asdict(self)
         result["complete"] = not (self.read_failed or self.invalid or self.conflicts or self.limited or self.cancelled)
         return result
+
+
+def scan_providers(registry, supported):
+    """Select connected providers before announcing phases or reading directories."""
+    if registry is None:
+        return []
+    available = {provider.key: provider for provider in registry.available()}
+    return [available[key] for key in supported if key in available]
 
 
 def safe_name(value):
@@ -268,6 +278,8 @@ def scan_account(*, reader, reference, provider, key, root, cloud_root, origin, 
         if not still_current():
             result.cancelled = True
         else:
+            # Local naming collisions do not invalidate a verified remote listing.
+            result.cloud_complete = True
             organizer.finish(result, still_current, record_metadata, record_name, sync_paths=True)
     report()
     return result

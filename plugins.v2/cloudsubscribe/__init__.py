@@ -1027,7 +1027,7 @@ class CloudSubscribe(_PluginBase):
         import hmac
         import time
         from .utils.account_strm import enabled as scoped_enabled, DRIVE_NAMES, playback_origin, binding
-        from .utils.scoped_scan import scan_account
+        from .utils.scoped_scan import scan_account, scan_providers
         from .utils.scoped_reconcile import capture_cleanup_baseline, reconcile_local
         from .utils.scan_lifecycle import ScanProgress
         from .utils.smart_strm import Organizer
@@ -1111,14 +1111,13 @@ class CloudSubscribe(_PluginBase):
             if isinstance(extensions, str):
                 extensions = [value.strip() for value in extensions.split(",")]
             roots = {"115": "p115_media_path", "quark": "quark_media_path"}
-            for index, drive in enumerate(DRIVE_NAMES):
-                phase = 5 + int(85 * index / max(len(DRIVE_NAMES), 1))
+            providers = scan_providers(registry, DRIVE_NAMES)
+            if not providers:
+                return finish({"status": "no_drives", "drives": {}})
+            for index, provider in enumerate(providers):
+                drive = provider.key
+                phase = 5 + int(85 * index / len(providers))
                 publish(phase, f"{drive}：正在检查网盘账号及目录", force=True)
-                try:
-                    provider = registry.get(drive)
-                except KeyError:
-                    results[drive] = {"status": "not_connected"}
-                    continue
                 if not provider.playback_binding:
                     results[drive] = {"status": "unverified_account"}
                     continue
@@ -1204,7 +1203,8 @@ class CloudSubscribe(_PluginBase):
                     if cleanup:
                         publish(phase + 2, f"{drive}：检查失效 STRM 并复核网盘目录", force=True)
                         report = {"status": "scan_incomplete", "quarantined": 0}
-                        if results[drive]["complete"]:
+                        if result.cloud_complete and not (result.cancelled or result.limited or result.read_failed
+                                                          or result.invalid) and current():
                             report = {"status": "native_tasks_pending", "quarantined": 0}
                             handler = self._sync_handler
                             cross = self._cross_transfer_manager
@@ -1229,10 +1229,18 @@ class CloudSubscribe(_PluginBase):
                                         reader=reader, reference=reference, provider=provider,
                                         key=key, root=local_root, cloud_root=cloud_root,
                                         root_identity=getattr(result, "_root_identity", None),
-                                        origin=origin, route=route, live_urls=names,
+                                        origin=origin, route=route,
+                                        # Include live files even when local writing/indexing failed.
+                                        live_urls=(url for _, _, url in organizer.entries),
+                                        delete_confirmed=True,
                                         cleanup_baseline=cleanup_baseline, still_current=current,
                                         verify_account=verify_account)
                         results[drive]["cleanup"] = report
+                        if report.get("deleted"):
+                            publish(phase + 2, f"{drive}：已删除 {report['deleted']} 个失效 STRM", force=True)
+                    if result.iso_legacy_removed:
+                        publish(phase + 2, f"{drive}：已移除 {result.iso_legacy_removed} 个旧版 ISO 链接，"
+                                "保留 .iso.strm", force=True)
                     publish(phase + 3, f"{drive}：已检查 {result.files} 个媒体，新增 {result.created}，"
                             f"更新 {result.updated}，保留 {result.unchanged}，冲突 {result.conflicts}，"
                             f"读取失败 {result.read_failed}", force=True)
@@ -1247,9 +1255,8 @@ class CloudSubscribe(_PluginBase):
                     logger.warning(f"分盘 STRM 扫描失败：{drive} ({type(error).__name__})")
             complete = bool(results) and all(
                 (value.get("complete") is True and value.get("cleanup", {}).get("status", "unchanged")
-                 in {"unchanged", "quarantined"} and
+                 in {"unchanged", "quarantined", "deleted"} and
                  (naming_mode == "preview" or value.get("subscription_index") == "ready"))
-                or value.get("status") == "not_connected"
                 for value in results.values())
             # A completed normal scan should also recognize manually added episodes
             # in the active subscription account. Never run searches from this hook.
@@ -1273,6 +1280,8 @@ class CloudSubscribe(_PluginBase):
             refreshed = ("preview" if naming_mode == "preview" else
                          refresh_scanned_emby(self, any(value.get("created", 0) or value.get("updated", 0)
                                                        or (value.get("naming") or {}).get("renamed", 0)
+                                                       or value.get("iso_legacy_removed", 0)
+                                                       or value.get("cleanup", {}).get("deleted", 0)
                                                        or value.get("cleanup", {}).get("quarantined", 0)
                                                        for value in results.values())))
             return finish({"status": "complete" if complete and any(value.get("complete") for value in results.values())

@@ -196,3 +196,43 @@ def test_second_root_inventory_failure_never_quarantines(tmp_path):
             return NS(checked=False, files=[])
     report = run(tmp_path, reader=Incomplete())
     assert report['status'] == 'cloud_unconfirmed' and dead.exists()
+
+
+def test_delete_confirmed_stale_only(tmp_path):
+    stale, _ = write(tmp_path, 'stale.strm', 'stale')
+    missing, _ = write(tmp_path, 'Gone/old.iso.strm', 'gone')
+    alive, live_url = write(tmp_path, 'TV/live.strm', 'current')
+    foreign, _ = write(tmp_path, 'else.strm', 'other', provider(uid='200'))
+    sub = stale.with_suffix('.srt')
+    sub.write_text('keep')
+    manual = stale.with_name('manual.strm')
+    manual.write_text('custom')
+    report = run(tmp_path, delete_confirmed=True, live_urls=iter([live_url]))
+    assert report['status'] == 'deleted' and report['deleted'] == 2
+    assert not stale.exists() and not missing.exists()
+    assert all(p.exists() for p in (alive, foreign, sub, manual))
+    assert not (tmp_path / '.cloudsubscribe-quarantine').exists()
+
+
+def test_delete_refuses_missing_identity_and_changed_snapshot(tmp_path):
+    stale, _ = write(tmp_path, 'old.strm', 'previous')
+    for opts in (dict(cleanup_baseline=None), dict(verify_account=lambda: False),
+                 dict(reader=Reader(root_id='different')), dict(still_current=lambda: False),
+                 dict(live_urls={'unsigned'}), dict(max_quarantine=0)):
+        assert run(tmp_path, delete_confirmed=True, **opts)['deleted'] == 0 and stale.exists()
+    class Changed(Reader):
+        def refresh_directories(self):
+            stale.write_text('replacement')
+    assert run(tmp_path, reader=Changed(), delete_confirmed=True)['deleted'] == 0
+    assert stale.read_text() == 'replacement'
+
+
+def test_delete_does_not_remove_reappeared_or_unverified_files(tmp_path):
+    old, _ = write(tmp_path, 'old.strm', 'abc')
+    moved = Reader({'root': [NS(name='new.iso', id='abc', is_directory=False)]})
+    assert not run(tmp_path, reader=moved, delete_confirmed=True)['deleted']
+    class Offline(Reader):
+        def list_directory(self, directory_id):
+            return NS(checked=False, files=[])
+    assert not run(tmp_path, reader=Offline(), delete_confirmed=True)['deleted']
+    assert old.exists()

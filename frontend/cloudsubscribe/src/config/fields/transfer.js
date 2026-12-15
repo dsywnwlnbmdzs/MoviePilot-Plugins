@@ -368,7 +368,7 @@ export function createTransferSection(options) {
             key: "scoped_strm_cleanup_enabled",
             label: "自动清理失效 STRM",
             type: "switch",
-            hint: "仅完整扫描并复核账号、网盘目录后隔离失效 STRM；不删除网盘文件。最多 500 个/盘/次。",
+            hint: "完整读取网盘并二次确认源文件已不存在后，直接删除对应的本地 STRM。每盘每次最多 500 个。网盘原件和本地字幕不受影响。",
             cols: 12,
             show: (config) => options.scopedStrmEnabled && config.strm_generate_enabled,
           },

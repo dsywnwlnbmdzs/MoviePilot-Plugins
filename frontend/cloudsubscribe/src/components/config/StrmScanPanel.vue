@@ -26,7 +26,7 @@
       <div ref="box" class="scan-body" tabindex="0" @scroll="trackScroll">
         <div v-if="!data && !state.notice">{{ busy === 'scan' ? '正在请求扫描…' : '正在读取日志…' }}</div>
         <div v-if="data?.dropped" class="text-medium-emphasis">仅显示最近 {{ data.events.length }} 条记录</div>
-        <div v-for="(entry, i) in data?.events || []" :key="(data.dropped || 0) + i" class="scan-line">
+        <div v-for="(entry, i) in visibleEvents" :key="(data.dropped || 0) + i" class="scan-line">
           <time class="text-medium-emphasis">{{ stamp(entry.at) }}</time>
           <span>{{ entry.text }}</span>
         </div>
@@ -35,7 +35,7 @@
           {{ data.finished_at ? stamp(data.finished_at) + ' · ' : '' }}{{ label(data.status) }}
           {{ data.error_type || '' }}
         </div>
-        <div v-for="(item, drive) in data?.drives || {}" :key="drive" class="scan-drive">
+        <div v-for="(item, drive) in visibleDrives" :key="drive" class="scan-drive">
           <strong>{{ drive === 'quark' ? '夸克' : drive }} · {{ driveState(item) }}</strong>
           <span v-if="item.error_type" class="text-error"> {{ item.error_type }}</span>
           <template v-if="item.directories != null">
@@ -45,7 +45,12 @@
               {{ item.limited ? ' · 达到扫描上限' : '' }}{{ item.cancelled ? ' · 已取消' : '' }}
             </div>
           </template>
-          <div v-if="item.cleanup">已隔离 {{ item.cleanup.quarantined || 0 }} · {{ label(item.cleanup.status) }}</div>
+          <div v-if="item.iso_legacy_removed">已删除 {{ item.iso_legacy_removed }} 个旧版 ISO 链接，保留 .iso.strm</div>
+          <div v-if="item.cleanup">
+            <span v-if="item.cleanup.quarantined">已隔离 {{ item.cleanup.quarantined }} 个失效 STRM</span>
+            <span v-else>已删除 {{ item.cleanup.deleted || 0 }} 个失效 STRM</span>
+            <span v-if="!['deleted', 'quarantined'].includes(item.cleanup.status)"> · {{ label(item.cleanup.status) }}</span>
+          </div>
           <div v-if="item.subscription_index">{{ label(item.subscription_index) }} · 已索引 {{ item.inventory_count || 0 }} 个媒体</div>
           <details v-if="item.conflict_details?.length">
             <summary>冲突详情（显示 {{ item.conflict_details.length }} / {{ item.conflicts }}）</summary>
@@ -73,6 +78,14 @@ const props = defineProps({
 })
 const emit = defineEmits(["action"])
 const data = computed(() => props.state.data)
+// Older persisted reports included unconnected drive placeholders.
+const visibleDrives = computed(() => Object.fromEntries(
+  Object.entries(data.value?.drives || {}).filter(([, item]) => item.status !== "not_connected")
+))
+const visibleEvents = computed(() => (data.value?.events || []).filter(entry => {
+  const drive = entry.text.split("：", 1)[0]
+  return data.value?.drives?.[drive]?.status !== "not_connected"
+}))
 const collapsed = ref(false)
 const box = ref(null)
 const active = computed(() => ["scan", "scan_status"].includes(props.busy))
@@ -88,6 +101,7 @@ const stamp = (seconds, full = false) => {
 function driveState(item) {
   if (item.complete) return "扫描完成"
   if (item.inventory_complete) return "索引完整，存在本地冲突"
+  if (item.cloud_complete && item.conflicts) return "网盘读取完整，存在本地冲突"
   return label(item.status || "scan_incomplete")
 }
 function request(action) {

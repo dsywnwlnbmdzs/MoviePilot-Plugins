@@ -82,6 +82,50 @@ class NamingTests(unittest.TestCase):
             route="d", extensions=[".iso", ".mkv"], still_current=lambda: True,
             organizer=self.organizer(mode, recognize=False))
 
+    def test_only_connected_scoped_providers(self):
+        quark = types.SimpleNamespace(key="quark")
+        other = types.SimpleNamespace(key="other")
+        for available, expected in [([], []), ([self.provider], [self.provider]),
+                                    ([quark], [quark]), ([other], []),
+                                    ([quark, self.provider, other], [self.provider, quark])]:
+            registry = types.SimpleNamespace(available=lambda: available)
+            self.assertEqual(scan.scan_providers(registry, account.DRIVE_NAMES), expected)
+
+    def test_verified_iso_pair_keeps_canonical_and_subtitle(self):
+        directory = ("电影", "阿凡达（系列）")
+        legacy = self.put(("Drive-115", *directory, Path(self.original).stem + ".strm"), self.value("disc1"))
+        canonical = self.put(("Drive-115", *directory, smart.output_name(self.original)), self.value("disc1", iso=True))
+        sub = legacy.with_suffix(".zh.srt")
+        sub.write_text("keep")
+        self.full_scan(directory, self.original, mode="preview")
+        self.assertTrue(legacy.exists() and canonical.exists())
+        self.assertFalse(self.full_scan(directory, self.original, incomplete=True).cloud_complete)
+        self.assertTrue(legacy.exists() and canonical.exists())
+        result = self.full_scan(directory, self.original)
+        self.assertTrue(result.summary()["complete"] and result.cloud_complete and result.inventory_complete)
+        self.assertEqual((result.updated, result.iso_legacy_removed, result.conflicts), (1, 1, 0))
+        self.assertFalse(legacy.exists())
+        self.assertEqual(canonical.read_text(), self.value("disc1", iso=True))
+        self.assertEqual(sub.read_text(), "keep")
+        again = self.full_scan(directory, self.original)
+        self.assertEqual((again.unchanged, again.iso_legacy_removed), (1, 0))
+
+    def test_iso_pair_upgrades_playback_alias_and_preserves_distinct_id(self):
+        legacy = self.put(("Drive-115", "disc.strm"), self.value("disc1", iso=True))
+        canonical = self.put(("Drive-115", "disc.iso.strm"), self.value("disc1"))
+        self.assertEqual(self.full_scan((), "disc.iso").iso_legacy_removed, 1)
+        self.assertEqual(canonical.read_text(), self.value("disc1", iso=True))
+        legacy.write_text(self.value("other"))
+        self.assertEqual(self.full_scan((), "disc.iso").iso_legacy_removed, 0)
+        self.assertEqual(legacy.read_text(), self.value("other"))
+
+    def test_duplicate_non_iso_is_not_auto_deleted(self):
+        paths = [self.put(("Drive-115", name), self.value("disc1")) for name in ("A.strm", "A.iso.strm")]
+        result = self.full_scan((), "A.mkv")
+        self.assertTrue(result.cloud_complete)
+        self.assertEqual((result.conflicts, result.iso_legacy_removed), (1, 0))
+        self.assertTrue(all(p.exists() for p in paths))
+
     def test_full_scan_relocates_anime_and_subtitle_once(self):
         folders = ("动漫", "作品", "Season 01")
         old = self.put(("Drive-115", "电视剧", *folders, "E01.strm"), self.value("disc1"))
