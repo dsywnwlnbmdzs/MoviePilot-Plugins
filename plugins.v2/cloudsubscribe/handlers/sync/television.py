@@ -1,5 +1,6 @@
 """电视剧订阅搜索、匹配与转存流程。"""
 import copy
+from datetime import date
 from typing import Any, Dict, List, Optional, Set
 
 from app.log import logger
@@ -190,6 +191,22 @@ class TelevisionSyncProcessor(OwnerDelegator):
                 f"{mediainfo.title_year} S{season:02d} 待转存剧集："
                 f"{self._format_episode_ranges(set(missing_episodes))}"
             )
+
+            preparation = getattr(subscribe, "_cloudsubscribe_preparation", {}) or {}
+            if preparation.get("release_gate") and not manual_resources and not transient_target:
+                from ...utils.subscription_schedule import split_targets, next_recheck
+                target_episode_air_dates = preparation.get("episode_dates") or {}
+                if missing_episodes and target_episode_air_dates:
+                    today = date.today()
+                    missing_episodes, future = split_targets(
+                        missing_episodes, target_episode_air_dates, today)
+                    if future and not missing_episodes:
+                        next_check = next_recheck(future, today)
+                        self.defer_subscribe_until(subscribe, next_check, "缺集尚未播出")
+                        self._set_task_phase(subscribe, "等待下一集播出", 100)
+                        logger.info(f"{mediainfo.title_year} S{season:02d} 剩余缺集尚未播出，"
+                                    f"最早播出日期 {min(future.values()).isoformat()}")
+                        return transferred_count
 
             # 成功转存的集数列表
             success_episodes = []
