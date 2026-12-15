@@ -2600,6 +2600,13 @@ class PostprocessService(OwnerDelegator):
             directory_snapshot: Optional[Any] = None,
     ) -> bool:
         """完成 Magnet 单个匹配文件的元数据刮削、STRM 生成与媒体服务器通知。"""
+        strm_path = None
+        generate = bool(self._strm_generate_enabled and self._strm_generator and self._local_resource_path)
+        if generate:
+            strm_path = self._generate_strm(
+                cloud_dir, target_name, target_file=target_file,
+                lookup_target=False, log_success=False,
+            )
         self._scrape_metadata(
             cloud_dir,
             target_name,
@@ -2607,12 +2614,7 @@ class PostprocessService(OwnerDelegator):
             season=season,
             episode=episode,
         )
-        strm_path = None
-        if self._strm_generate_enabled and self._strm_generator and self._local_resource_path:
-            strm_path = self._generate_strm(
-                cloud_dir, target_name, target_file=target_file,
-                lookup_target=False, log_success=False,
-            )
+        if generate:
             if strm_path:
                 if is_upgrade and mode != "coexist" and replace_item and directory_snapshot:
                     if not self._delete_upgrade_old_file(replace_item, directory_snapshot):

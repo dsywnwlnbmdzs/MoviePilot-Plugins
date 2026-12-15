@@ -618,12 +618,23 @@ class SubtitleService(OwnerDelegator):
 
                 if not strm_path:
                     continue
-                local_path = strm_path.parent / target_name
+                # Keep remote subtitle names unchanged by the local STRM
+                # naming feature. Pair local copies with the actual STRM stem.
+                from ...utils.smart_strm import media_stem
+                original_stem = Path(str(item.get("file_name") or provisional_name)).stem
+                local_stem = media_stem(strm_path.name)
+                def local_name(name):
+                    if name.startswith(original_stem + "."):
+                        return local_stem + name[len(original_stem):]
+                    return name
+                local_target = local_name(target_name)
+                local_provisional = local_name(provisional_name)
+                local_path = strm_path.parent / local_target
                 if (
                         self._local_file_matches(local_path, expected_size, content_sha1)
                 ):
                     if provisional_name != target_name:
-                        old_local_path = strm_path.parent / provisional_name
+                        old_local_path = strm_path.parent / local_provisional
                         if (
                                 old_local_path != local_path
                                 and self._local_file_matches(
@@ -635,12 +646,18 @@ class SubtitleService(OwnerDelegator):
                 local_temp = None
                 try:
                     with tempfile.NamedTemporaryFile(
-                            prefix=f".{target_name}.", suffix=".tmp",
+                            prefix=".subtitle-", suffix=".tmp",
                             dir=str(strm_path.parent), delete=False
                     ) as handle:
                         local_temp = Path(handle.name)
                     shutil.copyfile(temp_path, local_temp)
-                    local_temp.replace(local_path)
+                    if local_stem != original_stem:
+                        # Never overwrite an unrelated subtitle at a
+                        # normalized multi-version destination.
+                        import os
+                        os.link(local_temp, local_path, follow_symlinks=False)
+                    else:
+                        local_temp.replace(local_path)
                 except Exception as error:
                     logger.debug(f"字幕写入 STRM 目录失败：{target_name}，{error}")
                     return False
@@ -650,7 +667,7 @@ class SubtitleService(OwnerDelegator):
                 if not local_path.is_file() or local_path.stat().st_size <= 0:
                     return False
                 if provisional_name != target_name:
-                    old_local_path = strm_path.parent / provisional_name
+                    old_local_path = strm_path.parent / local_provisional
                     if (
                             old_local_path != local_path
                             and self._local_file_matches(

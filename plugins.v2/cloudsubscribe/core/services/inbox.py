@@ -18,7 +18,8 @@ from ..cloud import CloudDriveCapability
 from ..media import recognize_media, tmdb_id_of
 from ..api.media_view import save_names
 from ...utils.account_strm import DRIVE_NAMES, account_root, enabled, sign_path, playback_origin
-from ...utils.scoped_scan import write_new
+from ...utils.smart_strm import write_managed, output_name
+from .strm_naming import Recognizer
 from ...utils.scoped_inbox import (InboxRejected, discover, exact_title, move_verified,
                                   observe, offline_clear, roots, root_path, safe_name, inbox_interval)
 from ...utils.strm import StrmGenerator
@@ -91,7 +92,8 @@ def signed_reference(provider, reference, item, key, route, origin):
         raise InboxRejected("Unsupported playback identifier")
     values = reference.reference_values(item)
     return origin + sign_path(key, route, provider.key, provider.playback_binding,
-                              str(values.get(reference.proxy_identifier) or ""))
+                              str(values.get(reference.proxy_identifier) or ""),
+                              iso=PurePosixPath(item.name).suffix.lower() == ".iso")
 
 
 def request_emby_refresh(host, token):
@@ -164,6 +166,7 @@ def run_inbox(owner):
     created = 0
     refresh_needed = False
     completed_targets = set()
+    recognizer = Recognizer(owner.chain) if config.get("strm_smart_naming_enabled") is True else None
     try:
         scan_locked = owner._scoped_scan_lock.acquire(blocking=False)
         if not scan_locked:
@@ -261,7 +264,7 @@ def run_inbox(owner):
                             raise InboxRejected("Invalid platform target")
                         account = account_root(local, drive, provider.playback_binding)
                         relative = target_dir.relative_to(media).parts
-                        strm_path = account.joinpath(*relative, PurePosixPath(target_name).stem + ".strm")
+                        strm_path = account.joinpath(*relative, output_name(target_name))
                         if strm_path.exists() or strm_path.is_symlink():
                             raise InboxRejected("STRM destination exists")
                         # Validate the source reference before any remote mutation.
@@ -274,24 +277,25 @@ def run_inbox(owner):
                                                  target_dir, target_name, current)
                             stats["moved"] += 1
                             value = signed_reference(provider, reference, moved, key, route, origin)
-                            output_name = PurePosixPath(moved.name).stem + ".strm"
-                            outcome = write_new(local, (*account.relative_to(local).parts, *relative),
-                                                output_name, value)
-                        if outcome not in {"created", "unchanged"}:
+                            observations = {}
+                            strm_path, outcome = write_managed(local, provider, key, route,
+                                relative, moved, value, current=current, recognize=recognizer,
+                                cloud_root=str(media), record_metadata=observations.__setitem__)
+                        if not strm_path or outcome not in {"created", "updated", "unchanged"}:
                             raise InboxRejected("STRM conflict after confirmed move")
-                        if outcome == "created":
-                            stats["strm_created"] += 1
+                        if outcome in {"created", "updated"}:
+                            stats["strm_created"] += int(outcome == "created")
                             created += 1
                             if config.get("media_server_refresh_enabled"):
                                 try:
                                     accepted = handler._media_server_notifier.notify(
-                                        path=account.joinpath(*relative, output_name), mediainfo=info,
+                                        path=strm_path, mediainfo=info,
                                         file_name=moved.name)
                                     refresh_needed = refresh_needed or not accepted
                                 except Exception:
                                     refresh_needed = True
                         try:
-                            save_names(owner.get_data_path(), {value: (moved.name, moved.size)})
+                            save_names(owner.get_data_path(), observations)
                         except Exception:
                             pass  # The normal reconciliation also rebuilds the filename index.
                         if moved.name != target_name:
