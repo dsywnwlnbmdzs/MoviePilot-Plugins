@@ -16,7 +16,7 @@ from app.schemas.types import MediaType
 from .runtime import sync_lock
 from ..cloud import CloudDriveCapability
 from ..media import recognize_media, tmdb_id_of
-from ..api.media_view import save_names
+from ..api.media_view import save_names, episode_inventory
 from ...utils.account_strm import DRIVE_NAMES, account_root, enabled, sign_path, playback_origin
 from ...utils.smart_strm import write_managed, output_name
 from .strm_naming import Recognizer
@@ -284,9 +284,11 @@ def run_inbox(owner):
                             stats["moved"] += 1
                             value = signed_reference(provider, reference, moved, key, route, origin)
                             observations = {}
+                            inventory_rows = []
                             strm_path, outcome = write_managed(local, provider, key, route,
                                 relative, moved, value, current=current, recognize=recognizer,
-                                cloud_root=str(media), record_metadata=observations.__setitem__)
+                                cloud_root=str(media), record_metadata=observations.__setitem__,
+                                record_inventory=inventory_rows.append)
                         if not strm_path or outcome not in {"created", "updated", "unchanged"}:
                             raise InboxRejected("STRM conflict after confirmed move")
                         if outcome in {"created", "updated"}:
@@ -302,8 +304,14 @@ def run_inbox(owner):
                                     refresh_needed = True
                         try:
                             save_names(owner.get_data_path(), observations)
+                            episode_inventory(owner.get_data_path(), local, provider, key, route,
+                                              str(media), create=True).save(inventory_rows)
                         except Exception:
-                            pass  # The normal reconciliation also rebuilds the filename index.
+                            try:
+                                episode_inventory(owner.get_data_path(), local, provider, key, route,
+                                                  str(media), create=True).invalidate()
+                            except Exception:
+                                pass  # Normal reconciliation rebuilds both indexes.
                         if moved.name != target_name:
                             stats["review"] += 1
                         if matched and moved.name == target_name and current():

@@ -709,6 +709,15 @@ class SyncNamingService(OwnerDelegator):
         """当前目标网盘名称，未获取到时回退为通用称呼。"""
         return str(getattr(getattr(self, "_cloud_drive", None), "name", "") or "网盘")
 
+    def _episode_inventory(self, *, create=False):
+        from ...core.api.media_view import episode_inventory
+        provider = self._cloud_drive
+        if not provider or not self._local_resource_path or self._cloud_drive_registry.get(provider.key) is not provider:
+            raise ValueError("订阅网盘账号未确认")
+        return episode_inventory(self._plugin.get_data_path(), Path(self._local_resource_path).parent,
+                                 provider, self._scoped_strm_key, self._scoped_route,
+                                 self._CLOUD_MEDIA_ROOT, create=create)
+
     def _scan_cloud_resource_episodes(
             self,
             subscribe,
@@ -717,7 +726,22 @@ class SyncNamingService(OwnerDelegator):
             start_episode: int,
             total_episode: int,
     ) -> Tuple[bool, Set[int], str]:
-        """普通补集核对真实网盘：新旧分类与同季目录取并集，不改写旧目录。"""
+        """普通补集优先查询本地签名 STRM；非分盘部署保留旧网盘核对。"""
+        from ...utils.account_strm import enabled as scoped_enabled
+        if scoped_enabled():
+            try:
+                index = self._episode_inventory()
+                effective = self._effective_mediainfo(subscribe, mediainfo)
+                checked, episodes, reason = index.query(
+                    effective, subscribe, season, start_episode, total_episode,
+                    lambda name: self._parse_resource_episode_names(
+                        [name], season, subscribe=subscribe))
+                if not checked:
+                    logger.warning(f"订阅 STRM 索引未确认（{reason}），暂停补集；请运行分盘 STRM 扫描")
+                return checked, episodes, "本地 STRM 集数索引"
+            except Exception as error:
+                logger.warning(f"订阅 STRM 索引不可用（{type(error).__name__}），请先扫描 STRM")
+                return False, set(), "本地 STRM 集数索引"
         cloud_root = getattr(self, "_CLOUD_MEDIA_ROOT", "/")
         reader = getattr(self, "_cloud_directories", None)
         label = f"{self._cloud_drive_name()}媒体路径"

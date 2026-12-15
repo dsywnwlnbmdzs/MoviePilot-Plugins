@@ -75,6 +75,7 @@ class MediaName:
     anime: bool = False
     title_dirs: tuple[str, ...] = ()
     team: str = ""
+    tmdb_id: str = ""
 
 def output_name(filename):
     return Path(filename).stem + (".iso.strm" if Path(filename).suffix.lower() == ".iso" else ".strm")
@@ -212,6 +213,7 @@ class Organizer:
         self.cloud_root = cloud_root
         self.progress = progress
         self.entries = []
+        self.inventory = []
         self.index = defaultdict(list)
         self.occupied = set()
         self.directory_names = {}
@@ -361,9 +363,11 @@ class Organizer:
             old = old_paths[0] if old_paths else None
             iso = Path(item.name).suffix.lower() == ".iso"
             desired = None
+            recognized = None
             if self.recognize and (not old or self.mode in {"preview", "apply"}):
                 try:
-                    desired = smart_path(relative, item.name, self.recognize(relative, item.name))
+                    recognized = self.recognize(relative, item.name)
+                    desired = smart_path(relative, item.name, recognized)
                 except Exception:
                     desired = None
                 if desired is None:
@@ -439,6 +443,7 @@ class Organizer:
                 if outcome in {"created", "updated", "unchanged"}:
                     self.occupied.add(target)
                     self.index[identity] = [target]
+                    self.inventory.append((value, relative, target, item.name, recognized))
                     if record_metadata is not None:
                         observation = (item.name, getattr(item, "size", None))
                         if self.cloud_root:
@@ -472,13 +477,16 @@ class Organizer:
 
 
 def write_managed(root, provider, key, route, relative, item, value, *, current,
-                  recognize=None, cloud_root=None, record_metadata=None):
+                  recognize=None, cloud_root=None, record_metadata=None, record_inventory=None):
     """Single-file entry point for transfer and inbox paths; reuse by identity."""
     from .scoped_scan import ScanResult
     organizer = Organizer(root, provider, key, route, recognize=recognize, cloud_root=cloud_root)
     organizer.add(relative, item, value)
     result = ScanResult()
     organizer.finish(result, current, record_metadata=record_metadata)
+    if record_inventory is not None and not (result.conflicts or result.invalid or result.cancelled):
+        for row in organizer.inventory:
+            record_inventory(row)
     identity = organizer.identity(value)
     paths = organizer.index.get(identity, ())
     if result.conflicts or result.invalid or result.cancelled or len(paths) != 1:

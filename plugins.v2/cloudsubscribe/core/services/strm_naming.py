@@ -149,4 +149,4 @@ class Recognizer:
         genre = getattr(info, "genre_ids", None) or ()
         anime = any(str(x) == "16" for x in genre) or any(x.casefold() in {"动漫", "anime", "动画"} for x in relative)
         return MediaName(title, english, year, kind, season, episodes, anime, tuple(title_dirs),
-                         str(getattr(file_meta, "resource_team", "") or ""))
+                         str(getattr(file_meta, "resource_team", "") or ""), str(tmdb_id_of(info)))

@@ -1,20 +1,25 @@
 # Subscription inventory reconciliation (1.7.20)
 
-Ordinary episodic subscriptions now refresh the selected drive's directory reader
-before calculating missing episodes. The read-only check includes the current
-season, the old platform season and exact identity/season aliases in known anime
-category roots. A read failure, an ambiguous show or an unparseable video defers
-the subscription instead of treating it as missing. The old category is not a
-write destination. Independent routing is still opt-in.
+Scoped STRM subscriptions use an account/root/route-specific episodic snapshot
+inside the existing private strm-media-names.sqlite3 database. Normal scans
+and applied naming scans publish a new snapshot only after the full account
+scan succeeds; preview never publishes a snapshot. Managed transfers and inbox
+writes update individual rows without extending the full-scan timestamp.
 
-The share-transfer and offline queue paths recheck before preparing writes.
-An ordinary queued offline package is also checked at submission; an unverified
-or partly present package is deferred without blacklisting its source. Normal
-complete STRM scans reconcile positive episode observations for active
-subscriptions on the selected drive without searching. Upgrade policies,
-other-drive ownership, arbitrary custom directory layouts and existing media
-migration are not changed.
+Queries use exact media aliases or TMDB identity, season/episode metadata and
+the signed local STRM. Historical category names are not part of media identity.
+The regular search, share transfer and offline submission checks use this same
+local index: no repeated cloud directory reads in scoped mode. A missing,
+failed, expired (48 hours), or ambiguous snapshot defers ordinary TV searches.
+Run one complete STRM scan on upgrade, and after external cloud changes; keep
+the existing scheduled scanner enabled to reconcile later edits/deletions.
+There is no per-subscription fallback cloud scan. Non-scoped deployments retain
+the previous cloud checks. Upgrade handling is unchanged.
 
-Run python -m unittest discover -s tests -p test_cloud_routing.py and
-python tests/test_unified_cloudsubscribe.py. Real cloud/Emby and full container
-regression remain necessary; the checks do not modify cloud media.
+The filename/size/path display table remains intact. The inventory stores only
+a hash of the verified drive/account/file reference, not the signed URL. Scan
+snapshots are atomically replaced; failed scans cannot confirm missing episodes.
+Queries read only matching STRMs, not the entire local directory tree.
+
+Run python tests/test_unified_cloudsubscribe.py and the runtime/container
+regression. Real cloud/Emby integration remains required before release.

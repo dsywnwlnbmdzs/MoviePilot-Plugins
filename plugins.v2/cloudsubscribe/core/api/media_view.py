@@ -255,3 +255,12 @@ def rewrite_metadata(payload, *, origin, route, read_local, lookup, preserve_dir
 
     visit(payload)
     return changed
+
+
+def episode_inventory(directory, root, provider, key, route, cloud_root, *, create=False):
+    """Use the same private SQLite file as the original-name/size mapping."""
+    from ...utils.episode_inventory import EpisodeInventory
+    path = _index_path(directory, create=create)
+    if path is None:
+        raise OSError("Private episode index unavailable")
+    return EpisodeInventory(path, root, provider, key, route, cloud_root)

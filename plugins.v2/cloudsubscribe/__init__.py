@@ -1029,7 +1029,7 @@ class CloudSubscribe(_PluginBase):
         from .utils.smart_strm import Organizer
         from .core.services.strm_naming import Recognizer
         from .core.services.runtime import sync_lock
-        from .core.api.media_view import save_names
+        from .core.api.media_view import save_names, episode_inventory
         from .utils.strm import StrmGenerator
 
         if not scoped_enabled() or not self._enabled:
@@ -1139,6 +1139,11 @@ class CloudSubscribe(_PluginBase):
                     reader = provider.require(CloudDriveCapability.DIRECTORY_READ)
                     reference = provider.require(CloudDriveCapability.PLAYBACK_REFERENCE)
                     scan_started_ns = time.time_ns()
+                    inventory = None
+                    if naming_mode != "preview":
+                        inventory = episode_inventory(self.get_data_path(), local_root, provider,
+                                                      key, route, cloud_root, create=True)
+                        inventory.invalidate()
 
                     def on_scan_progress(summary):
                         results[drive] = dict(summary, status="running")
@@ -1169,6 +1174,13 @@ class CloudSubscribe(_PluginBase):
                         except Exception as error:
                             logger.warning(f"STRM filename index update failed: {type(error).__name__}")
                     results[drive] = result.summary()
+                    if inventory is not None and results[drive]["complete"] and current():
+                        try:
+                            inventory.save(organizer.inventory, complete=True)
+                            results[drive]["subscription_index"] = "ready"
+                        except Exception as error:
+                            results[drive]["subscription_index"] = "failed"
+                            logger.warning(f"STRM 集数索引保存失败：{type(error).__name__}")
                     if cleanup:
                         publish(phase + 1, f"{drive}：检查失效 STRM 并复核网盘目录", force=True)
                         report = {"status": "scan_incomplete", "quarantined": 0}
@@ -1216,7 +1228,7 @@ class CloudSubscribe(_PluginBase):
             handler = self._sync_handler
             if naming_mode == "normal" and handler is not None and self._applied_config == config:
                 active = getattr(getattr(handler, "_cloud_drive", None), "key", "")
-                if results.get(active, {}).get("complete") is True:
+                if results.get(active, {}).get("subscription_index") == "ready":
                     try:
                         if (not handler.get_pending_finalize_tasks()
                                 and not (self._cross_transfer_manager and

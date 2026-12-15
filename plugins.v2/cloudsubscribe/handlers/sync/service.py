@@ -1313,6 +1313,7 @@ class SyncHandler:
                     template_values=template_values,
                 )
                 observations = {}
+                inventory_rows = []
                 def current():
                     try:
                         return registry.get(self._cloud_drive.key) is self._cloud_drive
@@ -1324,6 +1325,7 @@ class SyncHandler:
                     target_file, content, current=current,
                     recognize=Recognizer(self._chain) if self._strm_smart_naming_enabled else None,
                     cloud_root=self._CLOUD_MEDIA_ROOT, record_metadata=observations.__setitem__,
+                    record_inventory=inventory_rows.append,
                 )
                 if not strm_path or outcome == "conflicts":
                     logger.warning("STRM 已存在且播放绑定不同，保留原文件")
@@ -1334,8 +1336,13 @@ class SyncHandler:
                 try:
                     if self._plugin is not None:
                         save_names(self._plugin.get_data_path(), observations)
+                        self._episode_inventory(create=True).save(inventory_rows)
                 except Exception as error:
-                    logger.warning(f"STRM filename index update failed: {type(error).__name__}")
+                    try:
+                        self._episode_inventory(create=True).invalidate()
+                    except Exception:
+                        pass
+                    logger.warning(f"STRM index update failed: {type(error).__name__}")
             else:
                 strm_path, content = self._strm_generator.write(
                     local_root=self._local_resource_path,
