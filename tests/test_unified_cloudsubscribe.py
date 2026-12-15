@@ -81,6 +81,8 @@ if __name__ == "__main__":
     suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(routing["CloudRoutingTest"]))
     inventory = runpy.run_path(str(ROOT / "tests/test_episode_inventory.py"))
     suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(inventory["EpisodeInventoryTest"]))
+    config_options = runpy.run_path(str(ROOT / "tests/test_config_options_contract.py"))
+    suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(config_options["ConfigOptionsContractTests"]))
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     if not result.wasSuccessful():
         raise SystemExit(1)

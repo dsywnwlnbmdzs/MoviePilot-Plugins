@@ -510,7 +510,7 @@ class PageApi(OwnerDelegator):
             )
             if normalized_scope == "base":
                 from ..checkin_manager import get_checkin_schemas
-                from ...utils.account_strm import enabled as scoped_enabled
+                # Use the module-level scoped_enabled in every options scope.
                 provider_map = {p.key: p for p in providers}
                 cloud_drives = []
                 for def_cls in DriverRegistry.get_definitions():
