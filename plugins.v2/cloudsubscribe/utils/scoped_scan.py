@@ -249,6 +249,9 @@ def scan_account(*, reader, reference, provider, key, root, cloud_root, origin, 
             except (OSError, ScopeError, ValueError, TypeError, UnicodeError):
                 result.invalid += 1
     # Batch organization must not act on an incomplete cloud listing.
-    if organizer is not None and result.summary()["complete"] and still_current():
-        organizer.finish(result, still_current, record_metadata, record_name)
+    if organizer is not None and result.summary()["complete"]:
+        if not still_current():
+            result.cancelled = True
+        else:
+            organizer.finish(result, still_current, record_metadata, record_name)
     return result

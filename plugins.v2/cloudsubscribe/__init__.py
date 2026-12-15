@@ -978,7 +978,7 @@ class CloudSubscribe(_PluginBase):
                     if config != self._applied_config:
                         result = {"status": "configuration_changed", "drives": {}}
                     else:
-                        result = self.run_scoped_strm_scan(naming_mode=action)
+                        result = self.run_scoped_strm_scan(naming_mode=action, expected_config=config)
                 except Exception as error:
                     logger.warning(f"STRM naming failed: {type(error).__name__}")
                     result = {"status": "failed", "drives": {}}
@@ -991,7 +991,7 @@ class CloudSubscribe(_PluginBase):
             Thread(target=run, name="cloudsubscribe-strm-naming", daemon=True).start()
             return {"success": True, "data": copy.deepcopy(self._strm_naming_job)}
 
-    def run_scoped_strm_scan(self, naming_mode="normal") -> dict:
+    def run_scoped_strm_scan(self, naming_mode="normal", expected_config=None) -> dict:
         """Scan verified cloud roots and reconcile only local STRMs."""
         from .core.cloud import CloudDriveCapability
         from .utils.account_strm import enabled as scoped_enabled, DRIVE_NAMES, playback_origin
@@ -1018,6 +1018,8 @@ class CloudSubscribe(_PluginBase):
         results = {}
         try:
             config = copy.deepcopy(self._applied_config or {})
+            if expected_config is not None and config != expected_config:
+                return {"status": "configuration_changed", "drives": {}}
             registry = self._cloud_drive_registry
             key = self._scoped_strm_key
             smart = config.get("strm_smart_naming_enabled") is True
@@ -1101,6 +1103,7 @@ class CloudSubscribe(_PluginBase):
             from .core.services.inbox import refresh_scanned_emby
             refreshed = ("preview" if naming_mode == "preview" else
                          refresh_scanned_emby(self, any(value.get("created", 0) or value.get("updated", 0)
+                                                       or (value.get("naming") or {}).get("renamed", 0)
                                                        for value in results.values())))
             return {"status": "complete" if complete and any(value.get("complete") for value in results.values())
                     else "partial", "drives": results, "emby_refresh": refreshed}
