@@ -1099,6 +1099,11 @@ async function runScopedMaintenance(action) {
     cleanup_limit: "超过单次清理上限", local_limit: "超过本地扫描上限",
     local_error: "本地操作异常", recheck_failed: "复核失败", cancelled: "已取消",
     invalid_scope: "范围无效", offline_tasks_pending: "离线任务未完成",
+    baseline_unavailable: "清理快照未确认",
+    duplicate_reference: "同一网盘文件有多个 STRM",
+    target_occupied: "目标 STRM 已被占用", sidecar_occupied: "字幕或元数据同名",
+    move_refused: "安全移动被拒绝", write_conflict: "STRM 写入冲突",
+    ready: "集数索引可用", scan_required: "集数索引待确认",
   }
   const label = (status) => labels[status] || status || "待检查"
   try {
@@ -1107,14 +1112,23 @@ async function runScopedMaintenance(action) {
     const details = Object.entries(data.drives || {}).map(([drive, value]) => {
       const name = drive === "115" ? "115" : drive === "quark" ? "夸克" : drive
       if (action === "scan" || action === "scan_status") {
-        const state = value.status === "running" ? "正在扫描" : value.complete ? "扫描完成" : label(value.status || "scan_incomplete")
+        const state = value.status === "running" ? "正在扫描" : value.complete ? "扫描完成"
+          : value.inventory_complete ? "媒体索引完整，存在本地冲突" : label(value.status || "scan_incomplete")
         const cleanup = value.cleanup
+        const conflicts = Array.isArray(value.conflict_details) ? value.conflict_details : []
+        const conflictText = conflicts.map((item) => label(item.reason) + "：" + item.source
+          + (item.paths?.length ? "（" + item.paths.join(" / ") + "）" : "")
+          + (item.indexed ? " [已计入索引]" : " [待处理]")).join("；")
         return name + "：" + state + "，目录 " + (value.directories || 0) + "，媒体 " + (value.files || 0)
           + "，新增 " + (value.created || 0) + "，保留 " + (value.unchanged || 0)
           + "，读取失败 " + (value.read_failed || 0) + "，冲突 " + (value.conflicts || 0)
           + "，无效 " + (value.invalid || 0) + (value.limited ? "，达到扫描上限" : "")
           + (value.cancelled ? "，已取消" : "") + (value.error_type ? "，错误：" + value.error_type : "")
           + (cleanup ? "，清理 " + (cleanup.quarantined || 0) + "（" + label(cleanup.status) + "）" : "")
+          + (value.subscription_index ? "，订阅：" + label(value.subscription_index)
+              + "，已索引 " + (value.inventory_count || 0) + " 个媒体" : "")
+          + (conflictText ? "；冲突详情：" + conflictText
+              + (value.conflicts > conflicts.length ? "；仅显示前 " + conflicts.length + " 项" : "") : "")
       }
       return name + "：" + label(value.status) + "，发现 " + (value.discovered || 0) + "，移库 " + (value.moved || 0)
         + "，待检查 " + ((value.review || 0) + (value.unrecognized || 0))

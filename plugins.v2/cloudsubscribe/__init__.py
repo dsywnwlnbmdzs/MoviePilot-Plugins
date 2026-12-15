@@ -1181,13 +1181,15 @@ class CloudSubscribe(_PluginBase):
                         except Exception as error:
                             logger.warning(f"STRM filename index update failed: {type(error).__name__}")
                     results[drive] = result.summary()
-                    if inventory is not None and results[drive]["complete"] and current():
+                    if inventory is not None and results[drive]["inventory_complete"] and current():
                         try:
                             inventory.save(organizer.inventory, complete=True, started_ns=scan_started_ns)
                             results[drive]["subscription_index"] = "ready"
                         except Exception as error:
                             results[drive]["subscription_index"] = "failed"
                             logger.warning(f"STRM 集数索引保存失败：{type(error).__name__}")
+                    elif inventory is not None:
+                        results[drive]["subscription_index"] = "scan_required"
                     if cleanup:
                         publish(phase + 1, f"{drive}：检查失效 STRM 并复核网盘目录", force=True)
                         report = {"status": "scan_incomplete", "quarantined": 0}
@@ -1220,7 +1222,10 @@ class CloudSubscribe(_PluginBase):
                                         cleanup_baseline=cleanup_baseline, still_current=current,
                                         verify_account=verify_account)
                         results[drive]["cleanup"] = report
-                    log_summary = {k: v for k, v in results[drive].items() if k != "naming"}
+                    # Detailed media paths are shown only in the administrator UI,
+                    # not in routine diagnostic logs.
+                    log_summary = {k: v for k, v in results[drive].items()
+                                   if k not in {"naming", "conflict_details"}}
                     logger.info(f"分盘 STRM 扫描：{drive} {log_summary}")
                 except Exception as error:
                     results[drive] = {"status": "failed", "error_type": type(error).__name__}

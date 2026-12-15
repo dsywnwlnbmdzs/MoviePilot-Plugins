@@ -185,5 +185,68 @@ class NamingTests(unittest.TestCase):
         self.assertEqual(path, again)
         self.assertEqual(len(list(self.root.rglob("*.strm"))), 1)
 
+
+    def test_duplicate_reference_is_indexed_without_deleting(self):
+        value = self.value("disc1", iso=True)
+        canonical = self.put(("Drive-115", *self.relative, smart.output_name(self.original)), value)
+        other = self.put(("Drive-115", "old", "old.iso.strm"), value)
+        org = self.organizer("normal", recognize=False)
+        org.add(self.relative, self.item(), value)
+        result, meta = scan.ScanResult(), {}
+        org.finish(result, lambda: True, record_metadata=meta.__setitem__)
+        self.assertEqual(result.conflicts, 1)
+        self.assertFalse(result.summary()["complete"])
+        self.assertTrue(result.inventory_complete)
+        self.assertEqual(result.indexed_conflicts, 1)
+        self.assertEqual(result.inventory_count, 1)
+        self.assertEqual(self.root.joinpath(*org.inventory[0][2]), canonical)
+        self.assertEqual(result.conflict_details[0]["reason"], "duplicate_reference")
+        self.assertTrue(result.conflict_details[0]["indexed"])
+        self.assertNotIn(value, str(result.conflict_details))
+        self.assertTrue(other.exists() and canonical.exists())
+        self.assertIn(value, meta)
+
+    def test_occupied_unverified_target_blocks_inventory(self):
+        path = self.put(("Drive-115", *self.relative, smart.output_name(self.original)),
+                        "http://invalid.example/unsigned")
+        org = self.organizer("normal", recognize=False)
+        org.add(self.relative, self.item(), self.value("disc1", iso=True))
+        result = scan.ScanResult()
+        org.finish(result, lambda: True)
+        self.assertEqual(result.conflicts, 1)
+        self.assertFalse(result.inventory_complete)
+        self.assertEqual(result.inventory_count, 0)
+        self.assertEqual(result.conflict_details[0]["reason"], "target_occupied")
+        self.assertFalse(result.conflict_details[0]["indexed"])
+        self.assertEqual(path.read_text(), "http://invalid.example/unsigned")
+
+    def test_sidecar_conflict_still_indexes_verified_media(self):
+        old = self.put(("Drive-115", *self.relative, "water.iso.strm"), self.value("disc1", iso=True))
+        old.with_name("water.nfo").write_text("old")
+        dest = self.root.joinpath("Drive-115", *smart.smart_path(self.relative, self.original, self.movie))
+        dest.parent.mkdir(parents=True)
+        companion = dest.with_name(smart.media_stem(dest.name) + ".nfo")
+        companion.write_text("different")
+        result, _ = self.execute("apply", [(self.relative, self.item(), self.value("disc1", iso=True))])
+        self.assertEqual(result.conflicts, 1)
+        self.assertTrue(result.inventory_complete)
+        self.assertEqual(result.indexed_conflicts, 1)
+        self.assertEqual(result.conflict_details[0]["reason"], "sidecar_occupied")
+        self.assertTrue(old.exists())
+        self.assertFalse(dest.exists())
+        self.assertEqual(companion.read_text(), "different")
+
+    def test_partial_or_preview_never_confirms_inventory(self):
+        org = self.organizer("preview", recognize=False)
+        org.add(self.relative, self.item(), self.value("disc1", iso=True))
+        result = scan.ScanResult()
+        org.finish(result, lambda: True)
+        self.assertFalse(result.inventory_complete)
+        org = self.organizer("normal", recognize=False)
+        org.add(self.relative, self.item(), self.value("disc1", iso=True))
+        result = scan.ScanResult()
+        org.finish(result, lambda: False)
+        self.assertFalse(result.inventory_complete)
+
 if __name__ == "__main__":
     unittest.main()

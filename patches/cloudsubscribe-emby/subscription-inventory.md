@@ -26,3 +26,13 @@ Queries read only matching STRMs, not the entire local directory tree.
 
 Run python tests/test_unified_cloudsubscribe.py and the runtime/container
 regression. Real cloud/Emby integration remains required before release.
+
+Local naming/write conflicts are reported separately from the verified episodic
+inventory. A duplicate signed reference or blocked local rename can still
+contribute a verified observation; every distinct cloud identity must have a
+verified local STRM before a complete subscription snapshot is published.
+Unverified collisions, incomplete cloud reads, cancellation and previews do
+not establish missing episodes. Cleanup still requires the stricter original
+conflict-free scan result. The administrator scan summary displays bounded
+relative conflict paths and reasons, plus whether each conflict was indexed;
+routine logs do not emit those paths or playback URLs.

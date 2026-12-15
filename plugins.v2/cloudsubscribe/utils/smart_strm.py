@@ -338,6 +338,51 @@ class Organizer:
                     if out is not None:
                         os.close(out)
 
+    def _observe(self, relative, item, value, path, recognized, record_metadata, record_name):
+        self.inventory.append((value, relative, path, item.name, recognized))
+        if record_metadata is not None:
+            observation = (item.name, getattr(item, "size", None))
+            if self.cloud_root:
+                observation += (str(PurePosixPath(self.cloud_root, *relative, item.name)),)
+            record_metadata(value, observation)
+        if record_name is not None:
+            record_name(value, item.name)
+
+    def _conflict(self, result, reason, relative, item, value, paths=(), *,
+                  recognized=None, record_metadata=None, record_name=None):
+        """Keep conflicts visible and preserve every file; count only verified local links."""
+        result.conflicts += 1
+        self.stats["conflicts"] += 1
+        identity = self.identity(value)
+        verified = None
+        candidates = [p for p in dict.fromkeys(paths)
+                      if p and p[0] == self.account and all(safe_name(x) for x in p)
+                      and p[-1].lower().endswith(".strm")]
+        canonical = (self.account, *relative, output_name(item.name))
+        # Prefer the path corresponding to the actual source. Never choose by
+        # filename alone: the URL signature, account and file identity must agree.
+        for path in sorted(candidates, key=lambda p: (p != canonical, p)):
+            if self.mode == "preview":
+                break
+            try:
+                with directory_fd(self.root, path[:-1]) as fd:
+                    raw = read_local(fd, path[-1])
+                if identity and raw and self.identity(raw) == identity:
+                    verified = path
+                    break
+            except (OSError, ScopeError, ValueError):
+                continue
+        if verified is not None:
+            self._observe(relative, item, value, verified, recognized, record_metadata, record_name)
+            result.indexed_conflicts += 1
+        if len(result.conflict_details) < 40:
+            result.conflict_details.append({
+                "reason": reason,
+                "source": "/".join((self.account, *relative, item.name)),
+                "paths": ["/".join(p) for p in candidates[:4]],
+                "indexed": verified is not None,
+            })
+
     def finish(self, result, current, record_metadata=None, record_name=None):
         self.load()
         seen, shared, moved_sources = set(), defaultdict(set), defaultdict(set)
@@ -357,8 +402,8 @@ class Organizer:
             seen.add(identity)
             old_paths = self.index.get(identity, [])
             if len(old_paths) > 1:
-                result.conflicts += 1
-                self.stats["conflicts"] += 1
+                self._conflict(result, "duplicate_reference", relative, item, value, old_paths,
+                               record_metadata=record_metadata, record_name=record_name)
                 continue
             old = old_paths[0] if old_paths else None
             iso = Path(item.name).suffix.lower() == ".iso"
@@ -388,17 +433,19 @@ class Organizer:
                 continue
             if self._blocked(target, old):
                 # Distinct recognized editions must survive filename collisions.
+                original_target = target
                 target = version_path(target, identity) if desired else None
                 if not target or self._blocked(target, old):
-                    result.conflicts += 1
-                    self.stats["conflicts"] += 1
+                    self._conflict(result, "target_occupied", relative, item, value,
+                                   (old, original_target, target), recognized=recognized,
+                                   record_metadata=record_metadata, record_name=record_name)
                     continue
             companions = self._companions(old, target)
             moving = bool(old and old != target)
             if moving and any(self._blocked((*target[:-1], b), (*old[:-1], a))
                               for a, b in companions):
-                result.conflicts += 1
-                self.stats["conflicts"] += 1
+                self._conflict(result, "sidecar_occupied", relative, item, value, (old, target),
+                               recognized=recognized, record_metadata=record_metadata, record_name=record_name)
                 continue
             if moving or not old:
                 self.stats["planned"] += 1
@@ -419,8 +466,8 @@ class Organizer:
             try:
                 if moving:
                     if not self._move(old, target, value, companions):
-                        result.conflicts += 1
-                        self.stats["conflicts"] += 1
+                        self._conflict(result, "move_refused", relative, item, value, (old, target),
+                                       recognized=recognized, record_metadata=record_metadata, record_name=record_name)
                         continue
                     self.stats["renamed"] += 1
                     self.occupied.update((*target[:-1], b) for _, b in companions)
@@ -439,23 +486,19 @@ class Organizer:
                     # The old valid URL was moved intact. Count the path
                     # change separately so Emby is still refreshed.
                     result.updated += 1
-                setattr(result, outcome, getattr(result, outcome) + 1)
                 if outcome in {"created", "updated", "unchanged"}:
+                    setattr(result, outcome, getattr(result, outcome) + 1)
                     self.occupied.add(target)
                     self.index[identity] = [target]
-                    self.inventory.append((value, relative, target, item.name, recognized))
-                    if record_metadata is not None:
-                        observation = (item.name, getattr(item, "size", None))
-                        if self.cloud_root:
-                            observation += (str(PurePosixPath(self.cloud_root, *relative, item.name)),)
-                        record_metadata(value, observation)
-                    if record_name is not None:
-                        record_name(value, item.name)
+                    self._observe(relative, item, value, target, recognized, record_metadata, record_name)
+                elif outcome == "conflicts":
+                    self._conflict(result, "write_conflict", relative, item, value, (old, target),
+                                   recognized=recognized, record_metadata=record_metadata, record_name=record_name)
                 else:
-                    self.stats["conflicts"] += 1
+                    setattr(result, outcome, getattr(result, outcome) + 1)
             except (OSError, ScopeError, ValueError, UnicodeError):
-                result.conflicts += 1
-                self.stats["conflicts"] += 1
+                self._conflict(result, "local_error", relative, item, value, (old, target),
+                               recognized=recognized, record_metadata=record_metadata, record_name=record_name)
         if self.mode != "preview":
             for old, targets in shared.items():
                 if not current():
@@ -474,6 +517,15 @@ class Organizer:
                 elif any(_SHARED.fullmatch(name) for name in self.directory_names.get(old, ())):
                     self.stats["shared_pending"] += 1
         result.naming = self.stats
+        result.inventory_count = len(self.inventory)
+        # Every distinct cloud file must have a verified local observation.
+        # A successfully indexed conflict does not prove that it is safe to clean up.
+        result.inventory_complete = (
+            self.mode != "preview" and current()
+            and not (result.invalid or result.read_failed or result.limited or result.cancelled)
+            and len(self.inventory) == len(seen)
+            and result.conflicts == result.indexed_conflicts
+        )
 
 
 def write_managed(root, provider, key, route, relative, item, value, *, current,

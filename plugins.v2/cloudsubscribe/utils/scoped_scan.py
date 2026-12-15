@@ -5,7 +5,7 @@ import ctypes
 import os
 import secrets
 import stat
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, asdict, field
 from pathlib import Path, PurePosixPath
 
 from urllib.parse import urlsplit
@@ -27,6 +27,10 @@ class ScanResult:
     limited: bool = False
     cancelled: bool = False
     naming: dict | None = None
+    inventory_complete: bool = False
+    inventory_count: int = 0
+    indexed_conflicts: int = 0
+    conflict_details: list[dict] = field(default_factory=list)
 
     def summary(self):
         result = asdict(self)
