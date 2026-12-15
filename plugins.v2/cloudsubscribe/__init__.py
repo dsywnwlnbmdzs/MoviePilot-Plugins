@@ -967,13 +967,18 @@ class CloudSubscribe(_PluginBase):
             if old.get("status") == "running":
                 return {"success": False, "message": "存量整理任务正在运行"}
             if action == "apply" and (old.get("action") != "preview" or old.get("status") != "done"
-                                      or self._strm_naming_preview_config != self._applied_config):
+                                      or self._strm_naming_preview_config is None
+                                      or self._strm_naming_preview_config != self._applied_config
+                                      or not any(v.get("naming") for v in old.get("result", {}).get("drives", {}).values())):
                 return {"success": False, "message": "请先重新预览当前配置"}
             config = copy.deepcopy(self._applied_config)
             self._strm_naming_job = {"status": "running", "action": action}
             def run():
                 try:
-                    result = self.run_scoped_strm_scan(naming_mode=action)
+                    if config != self._applied_config:
+                        result = {"status": "configuration_changed", "drives": {}}
+                    else:
+                        result = self.run_scoped_strm_scan(naming_mode=action)
                 except Exception as error:
                     logger.warning(f"STRM naming failed: {type(error).__name__}")
                     result = {"status": "failed", "drives": {}}

@@ -431,6 +431,10 @@ class Organizer:
                 outcome = write_new(self.root, target[:-1], target[-1], value, update_origin=True)
                 if moving and outcome == "unchanged":
                     outcome = "updated"
+                if moving and outcome == "conflicts":
+                    # The old valid URL was moved intact. Count the path
+                    # change separately so Emby is still refreshed.
+                    result.updated += 1
                 setattr(result, outcome, getattr(result, outcome) + 1)
                 if outcome in {"created", "updated", "unchanged"}:
                     self.occupied.add(target)

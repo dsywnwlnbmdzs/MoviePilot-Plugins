@@ -113,12 +113,25 @@ class Recognizer:
         title_dirs = []
         titles = {title_key(x) for x in (title, english, title + " " + english, getattr(info, "original_title", "")) if x}
         for part in relative:
+            # A collection is not an individual movie/show title directory.
+            if re.search(r"(?i)(?:合集|系列|全集|collection|trilogy|anthology|box[ ._-]?set)", part):
+                continue
             stripped = re.sub(r"\s*\((?:18|19|20|21)\d{2}\)\s*$", "", part)
             if title_key(stripped) in titles or any(title_key(x) in titles for x in values(self.meta(part))):
                 title_dirs.append(part)
         if info.type == MediaType.TV:
             if episode is None or end is None or not 1 <= episode <= end <= 9999 or end - episode > 100:
                 return None
+            if code and re.match(r"(?i)[.-]?E\d+", Path(filename).stem[code.end():]):
+                return None
+            listed = getattr(file_meta, "episode_list", None)
+            if listed:
+                try:
+                    parsed = sorted(set(int(x) for x in listed))
+                    if parsed != list(range(episode, end + 1)):
+                        return None
+                except (TypeError, ValueError):
+                    return None
             if season is None:
                 available = getattr(info, "seasons", None)
                 known = {numeric(x) for x in available} - {None} if isinstance(available, dict) else set()
