@@ -784,6 +784,7 @@ const options = reactive({
   mediaservers: [],
   mediaLibraryWebhookUrls: {},
   strmVariables: [],
+  strm_smart_naming_supported: false,
   strmSample: "",
   strmProxyTemplate: "",
   strmProxyPortMissing: false,
@@ -958,6 +959,9 @@ function applyOptions(data) {
       data.media_library_webhook_urls && typeof data.media_library_webhook_urls === "object"
         ? data.media_library_webhook_urls
         : {}
+  }
+  if ("strm_smart_naming_supported" in data) {
+    options.strm_smart_naming_supported = data.strm_smart_naming_supported === true
   }
   if ("strm_variables" in data) {
     options.strmVariables = Array.isArray(data.strm_variables) ? data.strm_variables : []
