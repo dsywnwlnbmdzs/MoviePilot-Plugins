@@ -3,7 +3,6 @@ import time
 from pathlib import Path
 from types import SimpleNamespace as NS
 
-import pytest
 from isolated_package import load_module
 
 account = load_module('utils.account_strm')
@@ -71,11 +70,11 @@ def test_removed_directory_only_and_recoverable(tmp_path):
     assert run(tmp_path, live_urls={live_url})['quarantined'] == 0
 
 
-@pytest.mark.parametrize('reader', [Reader({'/media/TV': None}), Reader(root_id='changed')])
-def test_uncertain_cloud_never_changes_local(tmp_path, reader):
-    dead, _ = write(tmp_path, 'TV/E01.strm', 'deleted')
-    assert run(tmp_path, reader=reader)['status'] == 'cloud_unconfirmed'
-    assert dead.exists()
+def test_uncertain_cloud_never_changes_local(tmp_path):
+    for reader in (Reader({'/media/TV': None}), Reader(root_id='changed')):
+        dead, _ = write(tmp_path, 'TV/E01.strm', 'deleted')
+        assert run(tmp_path, reader=reader)['status'] == 'cloud_unconfirmed'
+        assert dead.exists()
 
 
 def test_live_file_appears_in_recheck(tmp_path):
