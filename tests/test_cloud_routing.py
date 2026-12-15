@@ -69,5 +69,39 @@ class CloudRoutingTest(unittest.TestCase):
             r.resolve_relative(self.settings(), "/media", media, "", "../escape.mkv", 1, lambda _: [])
 
 
+
+    def test_read_both_anime_locations_and_season_aliases(self):
+        media = NS(title="示例动画", year=2020, tmdb_id=123)
+        dirs = {
+            "/media/动漫": ["示例动画 (2020)", "示例动画 (2021)"],
+            "/media/动漫/示例动画 (2020)": ["Season 1", "Season 01", "Season 2"],
+            "/media/电视剧/动漫": ["示例动画 [tmdbid=123]"],
+            "/media/电视剧/动漫/示例动画 [tmdbid=123]": ["第1季"],
+        }
+        paths = r.subscription_season_candidates(
+            "/media", "/media/动漫/示例动画 (2020)/Season 1",
+            None, media, 1, ["/media/电视剧/动漫"], lambda p: dirs.get(str(p), []))
+        self.assertEqual({str(p) for p in paths}, {
+            "/media/动漫/示例动画 (2020)/Season 1",
+            "/media/动漫/示例动画 (2020)/Season 01",
+            "/media/电视剧/动漫/示例动画 [tmdbid=123]/第1季",
+        })
+
+    def test_read_only_scope_and_ambiguity(self):
+        media = NS(title="示例动画", year=2020, tmdb_id=123)
+        with self.assertRaises(ValueError):
+            r.subscription_season_candidates(
+                "/media", "/elsewhere/Show/Season 1", None, media, 1, [], lambda _: [])
+        with self.assertRaises(ValueError):
+            r.subscription_season_candidates(
+                "/media", "/media/动漫/示例动画 (2020)/Season 1", None, media, 1,
+                [], lambda _: ["示例动画", "示例动画 (2021)"])
+        def failed_read(_):
+            raise OSError("cloud listing failed")
+        with self.assertRaises(OSError):
+            r.subscription_season_candidates(
+                "/media", "/media/动漫/示例动画 (2020)/Season 1", None, media, 1,
+                [], failed_read)
+
 if __name__ == "__main__":
     unittest.main()

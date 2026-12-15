@@ -184,3 +184,67 @@ def resolve_relative(route, cloud_root, media, category, relative_name, season, 
                 if candidates:
                     parts[1] = candidates[0]
     return PurePosixPath(*base, *parts)
+
+
+def subscription_season_candidates(cloud_root, primary, legacy, media, season, extra_bases, list_dirs):
+    """Read-only union of exact identity matches in known category roots.
+
+    A legacy location is never a write destination. Failed or ambiguous reads
+    propagate to the caller, which must not interpret them as missing episodes.
+    """
+    root = PurePosixPath(cloud_root)
+    if not root.is_absolute() or ".." in root.parts:
+        raise ValueError("无效的媒体库根目录")
+    season = int(season)
+    expected_title = _normalized(getattr(media, "title", "") or "")
+    expected_year = str(getattr(media, "year", "") or "")
+    expected_id = str(getattr(media, "tmdb_id", "") or "")
+    candidates = set()
+    bases = set()
+    canonical = set()
+
+    def scoped(value):
+        path = PurePosixPath(value)
+        if (path == root or not path.is_relative_to(root)
+                or any(not _safe_name(p) for p in path.relative_to(root).parts)):
+            raise ValueError("订阅目录超出当前网盘媒体库范围")
+        return path
+
+    for value in (primary, legacy):
+        if value is None:
+            continue
+        path = scoped(value)
+        candidates.add(path)
+        if _season_number(path.name) == season and path.parent != root:
+            canonical.add(path.parent.name)
+            if path.parent.parent != root:
+                bases.add(scoped(path.parent.parent))
+    for base in extra_bases:
+        bases.add(scoped(base))
+
+    labels = {expected_title} | {_identity(name)[0] for name in canonical}
+    labels.discard("")
+    for base in sorted(bases):
+        strong, weak, conflict = set(), set(), False
+        for name in list_dirs(base):
+            if not _safe_name(name):
+                continue
+            title, year, media_id = _identity(name)
+            if title not in labels and not (expected_id and media_id == expected_id):
+                continue
+            if ((media_id and media_id != expected_id)
+                    or (year and year != expected_year)):
+                conflict = True
+                continue
+            if name in canonical or (media_id and media_id == expected_id) or (year and year == expected_year):
+                strong.add(name)
+            else:
+                weak.add(name)
+        if weak and (conflict or len(weak) > 1):
+            raise ValueError("订阅存在无法安全确认的同名目录，暂停补集")
+        for name in sorted(strong | weak):
+            show = scoped(base / name)
+            for child in list_dirs(show):
+                if _safe_name(child) and _season_number(child) == season:
+                    candidates.add(scoped(show / child))
+    return sorted(candidates)

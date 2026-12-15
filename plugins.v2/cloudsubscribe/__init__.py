@@ -1210,6 +1210,22 @@ class CloudSubscribe(_PluginBase):
                 (value.get("complete") is True and value.get("cleanup", {}).get("status", "unchanged")
                  in {"unchanged", "quarantined"}) or value.get("status") == "not_connected"
                 for value in results.values())
+            # A completed normal scan should also recognize manually added episodes
+            # in the active subscription account. Never run searches from this hook.
+            subscription_reconcile = "skipped"
+            handler = self._sync_handler
+            if naming_mode == "normal" and handler is not None and self._applied_config == config:
+                active = getattr(getattr(handler, "_cloud_drive", None), "key", "")
+                if results.get(active, {}).get("complete") is True:
+                    try:
+                        if (not handler.get_pending_finalize_tasks()
+                                and not (self._cross_transfer_manager and
+                                         self._cross_transfer_manager.list(active_only=True))):
+                            from app.db.subscribe_oper import SubscribeOper
+                            subscription_reconcile = handler.guardian_check(SubscribeOper().list())
+                    except Exception as error:
+                        logger.warning(f"扫描后订阅核对失败：{type(error).__name__}")
+                        subscription_reconcile = "failed"
             from .core.services.inbox import refresh_scanned_emby
             refreshed = ("preview" if naming_mode == "preview" else
                          refresh_scanned_emby(self, any(value.get("created", 0) or value.get("updated", 0)
@@ -1217,7 +1233,8 @@ class CloudSubscribe(_PluginBase):
                                                        or value.get("cleanup", {}).get("quarantined", 0)
                                                        for value in results.values())))
             return finish({"status": "complete" if complete and any(value.get("complete") for value in results.values())
-                           else "partial", "drives": results, "emby_refresh": refreshed})
+                           else "partial", "drives": results, "emby_refresh": refreshed,
+                           "subscriptions_completed": subscription_reconcile})
         except Exception as error:
             logger.warning(f"分盘 STRM 扫描配置无效：{type(error).__name__}")
             return finish({"status": "failed", "drives": results, "error_type": type(error).__name__})

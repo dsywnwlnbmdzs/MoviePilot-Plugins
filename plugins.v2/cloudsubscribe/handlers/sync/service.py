@@ -2020,16 +2020,17 @@ class SyncHandler:
             f"离线任务已提交：{pending[pending_key].get('staging_name') or pending[pending_key]['file_name']}"
         )
 
-    def _rollback_offline_submission(self, context: Dict[str, Any]) -> None:
+    def _rollback_offline_submission(self, context: Dict[str, Any], blacklist: bool = True) -> None:
         pending_key = str(context.get("pending_key") or "")
         with self._offline_pending_lock:
             pending = self._get_data(self._OFFLINE_PENDING_KEY) or {}
             if pending_key in pending and pending[pending_key].get("status") == "submitting":
                 pending.pop(pending_key, None)
                 self._save_offline_pending(pending)
-        self._add_offline_blacklist(
-            str(context.get("share_url") or ""), "提交离线下载失败"
-        )
+        if blacklist:
+            self._add_offline_blacklist(
+                str(context.get("share_url") or ""), "提交离线下载失败"
+            )
 
     def _submit_offline_packages(
             self, contexts: List[Dict[str, Any]]
@@ -2044,6 +2045,20 @@ class SyncHandler:
             if index > 0:
                 time.sleep(1.5)
             try:
+                # A queued ordinary TV package may have become unnecessary while
+                # another download or a manual cloud upload was completing.
+                targets = {int(ep) for ep in (item.get("target_episodes") or [])}
+                sub = item.get("subscribe")
+                if not item.get("upgrade") and item.get("season") is not None and targets and sub is not None:
+                    checked, present, _ = self._scan_cloud_resource_episodes(
+                        subscribe=sub, mediainfo=item["mediainfo"], season=int(item["season"]),
+                        start_episode=min(targets), total_episode=max(targets))
+                    if not checked or targets & present:
+                        item["deferred_recheck"] = True
+                        item["verified_episodes"] = sorted(targets & present) if checked else []
+                        self._rollback_offline_submission(item, blacklist=False)
+                        logger.info("离线提交前核对：已补录或网盘未核实，取消本次提交占位")
+                        continue
                 res = self._offline_download.add_offline_download(
                     item["share_url"],
                     item["staging_dir"],
@@ -3111,20 +3126,22 @@ class SyncHandler:
                 if not mediainfo:
                     continue
 
-                found_episodes = self._scan_local_resource_episodes(
-                    subscribe=subscribe,
-                    mediainfo=mediainfo,
-                    season=season,
-                    start_episode=start_ep,
-                    total_episode=total_ep,
-                )
+                if self._stop_requested() or self._is_cloud_upgrade_subscribe(subscribe):
+                    continue
+                checked, found_episodes, _ = self._scan_cloud_resource_episodes(
+                    subscribe=subscribe, mediainfo=mediainfo, season=season,
+                    start_episode=start_ep, total_episode=total_ep)
+                if not checked:
+                    continue
+                # This guardian is read-only with respect to the cloud. Do not
+                # downgrade progress during an outstanding transfer.
+                expected = set(range(start_ep, total_ep + 1))
                 if not found_episodes:
                     continue
-
                 remaining_lack = self._subscribe_handler.check_and_finish_subscribe(
                     subscribe=subscribe,
                     mediainfo=mediainfo,
-                    success_episodes=sorted(found_episodes),
+                    success_episodes=sorted(found_episodes & expected),
                 )
                 if remaining_lack == 0:
                     completed_count += 1

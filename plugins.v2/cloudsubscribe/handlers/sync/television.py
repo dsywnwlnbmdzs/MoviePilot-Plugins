@@ -208,6 +208,20 @@ class TelevisionSyncProcessor(OwnerDelegator):
                                     f"最早播出日期 {min(future.values()).isoformat()}")
                         return transferred_count
 
+            def refresh_missing_episodes():
+                nonlocal missing_episodes
+                checked, fresh, _ = self._scan_cloud_resource_episodes(
+                    subscribe=subscribe, mediainfo=mediainfo, season=season,
+                    start_episode=start_ep, total_episode=total_ep)
+                if not checked:
+                    logger.warning("转存前网盘核对失败，暂停剩余补集")
+                    return False
+                existing_episodes_in_resources.update(fresh & expected_episodes)
+                existing_episodes_for_manual.update(fresh)
+                missing_episodes = [episode for episode in missing_episodes if episode not in fresh]
+                return True
+
+            scan_blocked = False
             # 成功转存的集数列表
             success_episodes = []
 
@@ -439,6 +453,16 @@ class TelevisionSyncProcessor(OwnerDelegator):
                                     f"标题={magnet_title or resource_title}"
                                 )
                                 continue
+                            if not refresh_missing_episodes():
+                                scan_blocked = True
+                                break
+                            target_episodes = [
+                                ep for ep in target_episodes
+                                if ep not in existing_episodes_in_resources
+                                and ep not in existing_episodes_for_manual
+                            ]
+                            if not target_episodes:
+                                continue
                             pending_key = self._queue_magnet_package(
                                 resource,
                                 share_url,
@@ -566,6 +590,15 @@ class TelevisionSyncProcessor(OwnerDelegator):
                             require_media_match=is_cross_batch,
                         )
 
+                        # Recheck after resource lookup and immediately before planning writes.
+                        if not refresh_missing_episodes():
+                            scan_blocked = True
+                            break
+                        episodes_to_match = [
+                            ep for ep in episodes_to_match
+                            if ep not in existing_episodes_in_resources
+                            and ep not in existing_episodes_for_manual
+                        ]
                         matched_pairs = []
                         for episode in episodes_to_match:
                             matched_file, current_score = matched_files.get(
@@ -794,10 +827,24 @@ class TelevisionSyncProcessor(OwnerDelegator):
                             str(item.get("pending_key") or "")
                             for item in failed_contexts
                         }
+                        deferred_keys = {
+                            str(item.get("pending_key") or "") for item in failed_contexts
+                            if item.get("deferred_recheck")
+                        }
+                        for context in failed_contexts:
+                            verified = set(context.get("verified_episodes") or [])
+                            existing_episodes_in_resources.update(verified & expected_episodes)
+                            existing_episodes_for_manual.update(verified)
+                            if context.get("deferred_recheck") and not verified:
+                                scan_blocked = True
                         for item in history:
                             if str(item.get("finalize_key") or "") in failed_keys:
-                                item["status"] = "失败"
-                                item["error"] = "提交离线下载失败"
+                                if str(item.get("finalize_key") or "") in deferred_keys:
+                                    item["status"] = "跳过"
+                                    item["error"] = "离线提交前网盘复核未通过或剧集已存在"
+                                else:
+                                    item["status"] = "失败"
+                                    item["error"] = "提交离线下载失败"
                                 item.pop("finalize_key", None)
                         restored_episodes = {
                             int(episode)
@@ -809,8 +856,11 @@ class TelevisionSyncProcessor(OwnerDelegator):
                             discovered_manual_episodes.difference_update(restored_episodes)
                         else:
                             missing_episodes = sorted(
-                                set(missing_episodes) | restored_episodes
+                                (set(missing_episodes) | restored_episodes) - existing_episodes_in_resources
                             )
+
+                if scan_blocked:
+                    break
 
                 # 当前源处理完成
                 if missing_episodes:

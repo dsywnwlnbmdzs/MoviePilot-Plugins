@@ -77,6 +77,8 @@ def load_function_tests():
 if __name__ == "__main__":
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(UnifiedContracts)
     suite.addTests(load_function_tests())
+    routing = runpy.run_path(str(ROOT / "tests/test_cloud_routing.py"))
+    suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(routing["CloudRoutingTest"]))
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     if not result.wasSuccessful():
         raise SystemExit(1)

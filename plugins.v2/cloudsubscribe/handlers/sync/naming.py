@@ -37,7 +37,8 @@ from ...core.media import media_identity
 from ...utils import FileMatcher, MediaFileParser
 from .baseline import normalize_platform_cache_key
 from ...utils.episodes import format_episode_ranges
-from ...utils.cloud_routing import resolve_relative
+from ...utils.cloud_routing import (DEFAULTS, media_kind, resolve_relative,
+                                   subscription_season_candidates)
 from .utils import (
     is_upgrade_backup_name,
     strip_upgrade_backup_suffix,
@@ -716,17 +717,66 @@ class SyncNamingService(OwnerDelegator):
             start_episode: int,
             total_episode: int,
     ) -> Tuple[bool, Set[int], str]:
-        """扫描平台规则生成的网盘季目录；目录不存在时不创建。"""
-        valid, episode_files, cloud_path = self._scan_cloud_resource_episode_files(
-            subscribe=subscribe,
-            mediainfo=mediainfo,
-            season=season,
-            start_episode=start_episode,
-            total_episode=total_episode,
-        )
-        drive_name = self._cloud_drive_name()
-        label = f"{drive_name}媒体路径 {cloud_path}" if cloud_path else f"{drive_name}媒体路径"
-        return valid, set(episode_files), label
+        """普通补集核对真实网盘：新旧分类与同季目录取并集，不改写旧目录。"""
+        cloud_root = getattr(self, "_CLOUD_MEDIA_ROOT", "/")
+        reader = getattr(self, "_cloud_directories", None)
+        label = f"{self._cloud_drive_name()}媒体路径"
+        if not reader:
+            return False, set(), label
+        try:
+            # External/manual cloud writes do not invalidate our runtime directory cache.
+            # Resolve directly, without the cached _resolve_resource_season_dir.
+            reader.refresh_directories()
+            kwargs = dict(root_path=cloud_root, subscribe=subscribe, mediainfo=mediainfo,
+                          source_name=getattr(subscribe, "name", None) or mediainfo.title,
+                          season=season, episode=1)
+            primary = self._platform_rename_path(**kwargs)
+            legacy = self._platform_rename_path(**kwargs, routing_override=(None, reader, cloud_root))
+            if not primary:
+                return False, set(), label
+            effective = self._effective_mediainfo(subscribe, mediainfo)
+            category = self._resolve_classification_category(subscribe, effective)
+            route = getattr(self, "_cloud_routing", None)
+            extra = set()
+            if media_kind(effective, category) == "anime":
+                root = Path(cloud_root)
+                extra.update((root / DEFAULTS["anime"], root / DEFAULTS["tv"] / DEFAULTS["anime"]))
+                if isinstance(route, dict):
+                    extra.update((root.joinpath(*route["dirs"]["anime"]),
+                                  root.joinpath(*route["dirs"]["tv"], DEFAULTS["anime"])))
+            listings = {}
+
+            def read(path):
+                path = str(path)
+                if path not in listings:
+                    checked, files = self._resolve_and_list(reader, path)
+                    if not checked:
+                        raise ValueError("目标网盘目录未能核实")
+                    listings[path] = files
+                return listings[path]
+
+            paths = subscription_season_candidates(
+                cloud_root, primary.parent, legacy.parent if legacy else None,
+                effective, season, extra,
+                lambda path: [item.name for item in read(path) if item.is_directory],
+            )
+            found = set()
+            for path in paths:
+                for item in read(path):
+                    if item.is_directory or not MediaFileParser.is_video(item.name):
+                        continue
+                    episodes = self._parse_resource_episode_names(
+                        [item.name], season, subscribe=subscribe)
+                    if not episodes:
+                        # Unknown video identities must not turn into duplicate downloads.
+                        raise ValueError("季目录存在无法确认集号的视频")
+                    found.update(episode for episode in episodes
+                                 if episode >= start_episode and
+                                 (not total_episode or episode <= total_episode))
+            return True, found, label
+        except Exception as error:
+            logger.warning(f"订阅网盘核对未完成，本轮暂停补集：{type(error).__name__}")
+            return False, set(), label
 
     def _find_cloud_movie_file(
             self,
