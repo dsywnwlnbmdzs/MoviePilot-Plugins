@@ -4,7 +4,10 @@ Scoped STRM subscriptions use an account/root/route-specific episodic snapshot
 inside the existing private strm-media-names.sqlite3 database. Normal scans
 and applied naming scans publish a new snapshot only after the full account
 scan succeeds; preview never publishes a snapshot. Managed transfers and inbox
-writes update individual rows without extending the full-scan timestamp.
+writes update individual rows without extending the full-scan timestamp. The
+snapshot scope includes the configured video extensions. A complete scan
+retains newer incremental observations and previous confirmed TMDB identity
+for unchanged files, without recognizing the same media on every scan.
 
 Queries use exact media aliases or TMDB identity, season/episode metadata and
 the signed local STRM. Historical category names are not part of media identity.

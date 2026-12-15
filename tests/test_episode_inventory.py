@@ -1,6 +1,8 @@
 """Isolated SQLite/local-STRM checks; no provider network calls."""
 import importlib
 import sys
+import sqlite3
+import time
 import tempfile
 import types
 import unittest
@@ -87,6 +89,43 @@ class EpisodeInventoryTest(unittest.TestCase):
         self.index.save([])
         self.assertEqual(self.query(), (False, set(), "scan_required"))
 
+
+
+    def test_recognition_survives_normal_scan(self):
+        media = NS(title="Different folder", english="Different folder",
+                   year=2020, tmdb_id=123, kind="tv", season=1, episodes=(3,))
+        row = self.row("recognized", ("动漫", "Different folder (2020)", "Season 1"), 3,
+                       media=media, name="Different.S01E03.mkv")
+        self.index.save([row], complete=True)
+        self.index.save([(*row[:-1], None)], complete=True)
+        self.assertEqual(self.query()[1], {3})
+
+    def test_concurrent_incremental_not_lost_by_snapshot(self):
+        one = self.row("a", ("动漫", "Example Anime", "Season 1"), 1)
+        two = self.row("b", ("动漫", "Example Anime", "Season 1"), 2)
+        self.index.save([one], complete=True)
+        started_ns = time.time_ns()
+        self.index.invalidate()
+        self.index.save([two])
+        self.index.save([one], complete=True, started_ns=started_ns)
+        self.assertEqual(self.query()[1], {1, 2})
+
+    def test_expired_or_extension_change_defers(self):
+        one = self.row("a", ("动漫", "Example Anime", "Season 1"), 1)
+        self.index.save([one], complete=True)
+        changed = index_module.EpisodeInventory(self.db, self.root, self.provider,
+                         self.key, "play", "/media", [".mkv"])
+        self.assertEqual(changed.query(self.media, self.sub, 1, 1, 12, lambda _: set())[2], "scan_required")
+        with sqlite3.connect(self.db) as db:
+            db.execute("UPDATE cs_episode_snapshot SET verified_at=0")
+        self.assertEqual(self.query(), (False, set(), "scan_required"))
+
+    def test_unrecognized_other_season_does_not_hide_own_episode(self):
+        one = self.row("a", ("动漫", "Example Anime", "Season 1"), 1)
+        two = self.row("b", ("动漫", "Example Anime", "Season 2"), 1,
+                       name="Unknown.mkv")
+        self.index.save([one, two], complete=True)
+        self.assertEqual(self.query()[1], {1})
 
 if __name__ == "__main__":
     unittest.main()

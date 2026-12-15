@@ -1142,7 +1142,8 @@ class CloudSubscribe(_PluginBase):
                     inventory = None
                     if naming_mode != "preview":
                         inventory = episode_inventory(self.get_data_path(), local_root, provider,
-                                                      key, route, cloud_root, create=True)
+                                                      key, route, cloud_root, create=True,
+                                                      extensions=extensions)
                         inventory.invalidate()
 
                     def on_scan_progress(summary):
@@ -1176,7 +1177,7 @@ class CloudSubscribe(_PluginBase):
                     results[drive] = result.summary()
                     if inventory is not None and results[drive]["complete"] and current():
                         try:
-                            inventory.save(organizer.inventory, complete=True)
+                            inventory.save(organizer.inventory, complete=True, started_ns=scan_started_ns)
                             results[drive]["subscription_index"] = "ready"
                         except Exception as error:
                             results[drive]["subscription_index"] = "failed"
@@ -1220,7 +1221,9 @@ class CloudSubscribe(_PluginBase):
                     logger.warning(f"分盘 STRM 扫描失败：{drive} ({type(error).__name__})")
             complete = bool(results) and all(
                 (value.get("complete") is True and value.get("cleanup", {}).get("status", "unchanged")
-                 in {"unchanged", "quarantined"}) or value.get("status") == "not_connected"
+                 in {"unchanged", "quarantined"} and
+                 (naming_mode == "preview" or value.get("subscription_index") == "ready"))
+                or value.get("status") == "not_connected"
                 for value in results.values())
             # A completed normal scan should also recognize manually added episodes
             # in the active subscription account. Never run searches from this hook.

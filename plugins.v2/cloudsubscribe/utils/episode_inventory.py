@@ -76,7 +76,7 @@ def aliases_for(media, subscribe=None):
 class EpisodeInventory:
     """Snapshot absence is authoritative only after a fresh, complete scan."""
 
-    def __init__(self, dbpath, root, provider, key, route, cloud_root):
+    def __init__(self, dbpath, root, provider, key, route, cloud_root, extensions=None):
         self.dbpath, self.root = Path(dbpath), Path(root)
         self.provider, self.key, self.route = provider, key, route
         self.account = account_root(self.root, provider.key, provider.playback_binding).name
@@ -84,8 +84,10 @@ class EpisodeInventory:
         if not cloud.is_absolute() or cloud == PurePosixPath("/") or not all(safe_name(p) for p in cloud.parts[1:]):
             raise ScopeError("Invalid inventory cloud root")
         self.cloud_root = str(cloud)
+        extensions = extensions if extensions is not None else (".mkv", ".mp4", ".avi", ".iso")
+        ext_key = sorted({str(ext).strip().lower().lstrip(".") for ext in extensions if str(ext).strip()})
         self.scope = digest(json.dumps([str(self.root), provider.key, provider.playback_binding,
-                                       route, self.cloud_root], ensure_ascii=False))
+                                       route, self.cloud_root, ext_key], ensure_ascii=False))
 
     def _connection(self):
         return sqlite3.connect(self.dbpath, timeout=5)
@@ -97,7 +99,10 @@ class EpisodeInventory:
             scope TEXT NOT NULL, ref TEXT NOT NULL, local_path TEXT NOT NULL,
             cloud_path TEXT NOT NULL, name TEXT NOT NULL, year TEXT NOT NULL,
             tmdb TEXT NOT NULL, season INTEGER, episodes TEXT NOT NULL,
-            kind TEXT NOT NULL, uncertain INTEGER NOT NULL, PRIMARY KEY(scope,ref))""")
+            kind TEXT NOT NULL, uncertain INTEGER NOT NULL, observed_ns INTEGER NOT NULL,
+            PRIMARY KEY(scope,ref))""")
+        if "observed_ns" not in {row[1] for row in db.execute("PRAGMA table_info(cs_episode_inventory)")}:
+            db.execute("ALTER TABLE cs_episode_inventory ADD COLUMN observed_ns INTEGER NOT NULL DEFAULT 0")
         db.execute("""CREATE TABLE IF NOT EXISTS cs_episode_alias (
             scope TEXT NOT NULL, alias TEXT NOT NULL, ref TEXT NOT NULL,
             PRIMARY KEY(scope,alias,ref))""")
@@ -125,6 +130,7 @@ class EpisodeInventory:
             raise ScopeError("Invalid inventory path")
         ref = self._reference(value)
         labels, years, ids, seasons, episode_sets = set(), set(), set(), set(), []
+        malformed_codes = False
         for dirs, filename in ((relative, name), (local[1:-1], local[-1])):
             title, season = identity_parts(dirs, filename)
             title, year, tmdb = _identity(title)
@@ -140,6 +146,8 @@ class EpisodeInventory:
             if code:
                 seasons.add(code[0])
                 episode_sets.append(code[1])
+            elif _CODE.search(filename):
+                malformed_codes = True
         kind = ""
         if media is not None:
             kind = str(getattr(media, "kind", "") or "")
@@ -155,19 +163,23 @@ class EpisodeInventory:
                 seasons.add(int(media.season))
             if getattr(media, "episodes", ()):
                 episode_sets.append(set(media.episodes))
-        uncertain = (len(years) > 1 or len(ids) > 1 or len(seasons) > 1
+        recognized_year = str(getattr(media, "year", "") or "")
+        recognized_id = str(getattr(media, "tmdb_id", "") or "")
+        uncertain = (malformed_codes or len(ids) > 1 or len(seasons) > 1
+                     or (len(years) > 1 and not recognized_id)
                      or any(eps != episode_sets[0] for eps in episode_sets))
-        year = next(iter(years)) if len(years) == 1 else ""
+        year = recognized_year if recognized_id and recognized_year else (
+            next(iter(years)) if len(years) == 1 else "")
         tmdb = next(iter(ids)) if len(ids) == 1 else ""
         season = next(iter(seasons)) if len(seasons) == 1 else None
         episodes = sorted(episode_sets[0]) if episode_sets and not uncertain else []
         return ((self.scope, ref, "/".join(local),
                  str(PurePosixPath(self.cloud_root, *relative, name)), name,
-                 year, tmdb, season, json.dumps(episodes), kind, int(uncertain)),
+                 year, tmdb, season, json.dumps(episodes), kind, int(uncertain), time.time_ns()),
                 labels - {""})
 
-    def save(self, observations, *, complete=False):
-        """Replace only after a complete scan; transfer writes never extend freshness."""
+    def save(self, observations, *, complete=False, started_ns=None):
+        """Publish a complete snapshot atomically; preserve verified recognition and concurrent writes."""
         rows = {}
         for observation in observations:
             row, labels = self._record(observation)
@@ -175,12 +187,37 @@ class EpisodeInventory:
         with closing(self._connection()) as db, db:
             self._schema(db)
             db.execute("BEGIN IMMEDIATE")
+            old_aliases = {}
             if complete:
+                previous = {r[1]: r for r in db.execute(
+                    "SELECT * FROM cs_episode_inventory WHERE scope=?", (self.scope,))}
+                for alias, ref in db.execute(
+                        "SELECT alias,ref FROM cs_episode_alias WHERE scope=?", (self.scope,)):
+                    old_aliases.setdefault(ref, set()).add(alias)
+                for ref, old in previous.items():
+                    if started_ns is not None and old[11] >= started_ns:
+                        # A managed write completed after listing began. Keep that newer observation.
+                        rows[ref] = (old, old_aliases.get(ref, set()))
+                    elif ref in rows:
+                        row, labels = rows[ref]
+                        if not old[10] and old[6] and not row[10] and old[4] == row[4]:
+                            if ((row[6] and row[6] != old[6]) or
+                                    (row[7] is not None and old[7] is not None and row[7] != old[7]) or
+                                    (row[8] != "[]" and old[8] != "[]" and row[8] != old[8])):
+                                row = (*row[:10], 1, row[11])
+                            elif not row[6]:
+                                # Existing STRMs need not invoke TMDB recognition again.
+                                row = (*row[:5], old[5] or row[5], old[6],
+                                       row[7] if row[7] is not None else old[7],
+                                       row[8] if row[8] != "[]" else old[8],
+                                       old[9] or row[9], row[10], row[11])
+                                labels = labels | old_aliases.get(ref, set())
+                            rows[ref] = (row, labels)
                 db.execute("DELETE FROM cs_episode_alias WHERE scope=?", (self.scope,))
                 db.execute("DELETE FROM cs_episode_inventory WHERE scope=?", (self.scope,))
             for row, labels in rows.values():
                 db.execute("DELETE FROM cs_episode_alias WHERE scope=? AND ref=?", (self.scope, row[1]))
-                db.execute("INSERT OR REPLACE INTO cs_episode_inventory VALUES (?,?,?,?,?,?,?,?,?,?,?)", row)
+                db.execute("INSERT OR REPLACE INTO cs_episode_inventory VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", row)
                 db.executemany("INSERT OR IGNORE INTO cs_episode_alias VALUES (?,?,?)",
                                ((self.scope, label, row[1]) for label in labels))
             if complete:
@@ -212,14 +249,17 @@ class EpisodeInventory:
                 row = db.execute("SELECT verified_at,complete FROM cs_episode_snapshot WHERE scope=?", (self.scope,)).fetchone()
                 if not row or not row[1] or not 0 <= time.time() - row[0] <= MAX_AGE:
                     return False, set(), "scan_required"
-                args = [self.scope, tmdb, self.scope]
-                sql = "SELECT ref,local_path,name,year,tmdb,season,episodes,kind,uncertain FROM cs_episode_inventory WHERE scope=? AND ((tmdb<>'' AND tmdb=?) OR ref IN (SELECT ref FROM cs_episode_alias WHERE scope=?"
+                args = [self.scope, self.scope, tmdb, self.scope]
+                sql = ("SELECT ref,local_path,name,year,tmdb,season,episodes,kind,uncertain "
+                       "FROM cs_episode_inventory WHERE scope=? AND ref IN ("
+                       "SELECT ref FROM cs_episode_inventory WHERE scope=? AND tmdb=? AND tmdb<>'' "
+                       "UNION SELECT ref FROM cs_episode_alias WHERE scope=?")
                 if labels:
                     sql += " AND alias IN (" + ",".join("?" for _ in labels) + ")"
                     args.extend(sorted(labels))
                 else:
                     sql += " AND 0"
-                sql += "))"
+                sql += ")"
                 rows = db.execute(sql, args).fetchall()
         except sqlite3.Error:
             return False, set(), "scan_required"
