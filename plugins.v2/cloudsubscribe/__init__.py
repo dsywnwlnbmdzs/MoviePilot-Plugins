@@ -1014,7 +1014,11 @@ class CloudSubscribe(_PluginBase):
     def get_scoped_scan_status(self) -> dict:
         current = self.__dict__.get("_scoped_scan_runtime")
         if current:
-            return copy.deepcopy(current)
+            snapshot = copy.deepcopy(current)
+            if snapshot.get("status") == "running" and snapshot.get("started_at"):
+                import time
+                snapshot["elapsed_ms"] = max(0, int((time.time() - snapshot["started_at"]) * 1000))
+            return snapshot
         return self.get_data("scoped_strm_last_scan") or {"status": "never", "drives": {}}
 
     def run_scoped_strm_scan(self, naming_mode="normal", expected_config=None, progress_callback=None) -> dict:
@@ -1061,12 +1065,14 @@ class CloudSubscribe(_PluginBase):
                     "status": "running", "started_at": started,
                     "elapsed_ms": int((time.time() - started) * 1000),
                     "progress": value, "message": text, "drives": status_drives(),
+                    "events": tracker.events, "dropped": tracker.dropped,
                 }
 
         def finish(result):
             result = dict(result, started_at=started, finished_at=time.time(),
                           elapsed_ms=int((time.time() - started) * 1000))
             if naming_mode == "normal":
+                result.update(events=tracker.events, dropped=tracker.dropped)
                 public = dict(result, drives=status_drives())
                 self._scoped_scan_runtime = copy.deepcopy(public)
                 try:
@@ -1154,7 +1160,9 @@ class CloudSubscribe(_PluginBase):
                                 f"冲突 {summary['conflicts']}")
 
                     def progress(done, total):
-                        if naming_mode != "normal":
+                        if naming_mode == "normal":
+                            publish(phase + 1, f"{drive}：正在核对本地 STRM，{done}/{total}")
+                        else:
                             with self._strm_naming_job_lock:
                                 self._strm_naming_job.update({"drive": drive, "phase": "naming",
                                                               "done": done, "total": total})
@@ -1165,10 +1173,13 @@ class CloudSubscribe(_PluginBase):
                                           mode=naming_mode, cloud_root=cloud_root, progress=progress)
                     # Capture the eligible local files before the cloud scan,
                     # not after it. A missing/incomplete baseline disables cleanup.
+                    if cleanup:
+                        publish(phase, f"{drive}：记录清理前的本地 STRM", force=True)
                     cleanup_baseline = capture_cleanup_baseline(
                         root=local_root, provider=provider, key=key, origin=origin,
                         route=route, still_current=current,
                     ) if cleanup else None
+                    publish(phase, f"{drive}：开始读取网盘目录", force=True)
                     result = scan_account(
                         reader=reader, reference=reference,
                         provider=provider, key=key, root=local_root, cloud_root=cloud_root,
@@ -1191,7 +1202,7 @@ class CloudSubscribe(_PluginBase):
                     elif inventory is not None:
                         results[drive]["subscription_index"] = "scan_required"
                     if cleanup:
-                        publish(phase + 1, f"{drive}：检查失效 STRM 并复核网盘目录", force=True)
+                        publish(phase + 2, f"{drive}：检查失效 STRM 并复核网盘目录", force=True)
                         report = {"status": "scan_incomplete", "quarantined": 0}
                         if results[drive]["complete"]:
                             report = {"status": "native_tasks_pending", "quarantined": 0}
@@ -1222,6 +1233,9 @@ class CloudSubscribe(_PluginBase):
                                         cleanup_baseline=cleanup_baseline, still_current=current,
                                         verify_account=verify_account)
                         results[drive]["cleanup"] = report
+                    publish(phase + 3, f"{drive}：已检查 {result.files} 个媒体，新增 {result.created}，"
+                            f"更新 {result.updated}，保留 {result.unchanged}，冲突 {result.conflicts}，"
+                            f"读取失败 {result.read_failed}", force=True)
                     # Detailed media paths are shown only in the administrator UI,
                     # not in routine diagnostic logs.
                     log_summary = {k: v for k, v in results[drive].items()
@@ -1229,6 +1243,7 @@ class CloudSubscribe(_PluginBase):
                     logger.info(f"分盘 STRM 扫描：{drive} {log_summary}")
                 except Exception as error:
                     results[drive] = {"status": "failed", "error_type": type(error).__name__}
+                    publish(phase + 3, f"{drive}：扫描失败（{type(error).__name__}）", force=True)
                     logger.warning(f"分盘 STRM 扫描失败：{drive} ({type(error).__name__})")
             complete = bool(results) and all(
                 (value.get("complete") is True and value.get("cleanup", {}).get("status", "unchanged")
@@ -1238,6 +1253,7 @@ class CloudSubscribe(_PluginBase):
                 for value in results.values())
             # A completed normal scan should also recognize manually added episodes
             # in the active subscription account. Never run searches from this hook.
+            publish(92, "核对订阅完成情况", force=True)
             subscription_reconcile = "skipped"
             handler = self._sync_handler
             if naming_mode == "normal" and handler is not None and self._applied_config == config:
@@ -1253,6 +1269,7 @@ class CloudSubscribe(_PluginBase):
                         logger.warning(f"扫描后订阅核对失败：{type(error).__name__}")
                         subscription_reconcile = "failed"
             from .core.services.inbox import refresh_scanned_emby
+            publish(97, "检查是否需要刷新 Emby", force=True)
             refreshed = ("preview" if naming_mode == "preview" else
                          refresh_scanned_emby(self, any(value.get("created", 0) or value.get("updated", 0)
                                                        or (value.get("naming") or {}).get("renamed", 0)

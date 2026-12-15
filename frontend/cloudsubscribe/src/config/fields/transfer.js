@@ -383,12 +383,11 @@ export function createTransferSection(options) {
           },
           {
             key: "scoped_strm_status_action",
-            label: "查看扫描状态及上次结果",
+            label: "查看扫描日志",
             type: "scoped-action",
             action: "scan_status",
-            hint: "只读取状态，不触发扫描。包含目录、文件、失败、清理数量及耗时。",
             cols: 12,
-            show: () => options.scopedStrmEnabled,
+            show: (config) => options.scopedStrmEnabled && !config.strm_generate_enabled,
           },
           {
             key: "nfo_scrape_enabled",

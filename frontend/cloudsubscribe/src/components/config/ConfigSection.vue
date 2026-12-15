@@ -137,6 +137,12 @@
                       :rebuildable="Boolean(field.rebuild)"
                       @refresh="emit('refresh-account', field.accountKey)"
                       @rebuild="requestRebuild(field)" />
+                    <StrmScanPanel
+                      v-else-if="field.type === 'scoped-action' && field.action !== 'inbox'"
+                      :state="scanState"
+                      :busy="scopedActionBusy"
+                      :can-scan="field.action === 'scan'"
+                      @action="emit('scoped-action', $event)" />
                     <div v-else-if="field.type === 'scoped-action'">
                       <v-btn
                         color="primary"
@@ -615,6 +621,7 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue"
 import AccountInfo from "./AccountInfo.vue"
+import StrmScanPanel from "./StrmScanPanel.vue"
 import StrmNamingPanel from "./StrmNamingPanel.vue"
 import CheckinTimeline from "./CheckinTimeline.vue"
 import RegionMediaMapField from "./RegionMediaMapField.vue"
@@ -634,6 +641,7 @@ const props = defineProps({
   testingAutoSubscribeProxy: { type: Boolean, default: false },
   hdhiveOauthAction: { type: String, default: "" },
   proxyPortStatus: { type: Object, default: () => ({}) },
+  scanState: { type: Object, required: true },
   scopedActionBusy: { type: String, default: "" },
   scopedActionResult: { type: Object, default: null },
 })

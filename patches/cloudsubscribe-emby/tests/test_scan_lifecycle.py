@@ -42,3 +42,17 @@ def test_progress_throttled_and_callback_failure_isolated():
     def bad(**kw):
         raise RuntimeError('callback broken')
     m.ScanProgress(bad).emit(5, 'safe', force=True)
+
+
+def test_scan_log_is_bounded_throttled_and_snapshot_safe():
+    p = m.ScanProgress(clock=lambda: 0)
+    p.emit(1, 'start')
+    first = p.events
+    p.emit(1, 'too frequent')
+    p.emit(1, 'start', force=True)
+    assert len(p.events) == 1
+    for i in range(160):
+        p.emit(5, str(i), force=True)
+    assert len(p.events) == 150 and p.dropped == 11
+    assert first[0]['text'] == 'start' and p.events[0]['text'] == '10'
+    assert p.events[-1]['text'] == '159' and p.events[-1]['at'] > 0
