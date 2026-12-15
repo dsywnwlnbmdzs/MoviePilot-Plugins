@@ -83,6 +83,30 @@ def output_name(filename):
 def media_stem(filename):
     return filename[:-9] if filename.lower().endswith(".iso.strm") else filename[:-5]
 
+def synced_parent(relative, filename, old):
+    """Mirror cloud folders for plain links, retain normalized title/season names."""
+    previous = old[1:-1]
+    if previous == relative:
+        return relative
+
+    # A managed title can differ from its source. Keep its formatted suffix
+    # while changing the collection/category prefix (including TV/anime).
+    season = bool(previous and _SEASON_DIR.fullmatch(previous[-1]))
+    title = len(previous) - 1 - int(season)
+    match = re.search(r" \(((?:18|19|20|21)\d{2})\)$", previous[title]) if title >= 0 else None
+    if match and (media_stem(old[-1]) != Path(filename).stem
+                  or match[1] in media_stem(old[-1]).split(".")):
+        prefix = relative
+        if prefix and _SEASON_DIR.fullmatch(prefix[-1]):
+            prefix = prefix[:-1]
+        if prefix and prefix[-1].casefold() not in _CATEGORIES:
+            prefix = prefix[:-1]
+        if not prefix and previous and previous[0].casefold() in _CATEGORIES:
+            prefix = previous[:1]
+        return (*prefix, *previous[title:])
+    return relative
+
+
 def smart_path(relative, filename, media):
     """Return a safe relative path or None for an unresolved title/episode."""
     if not media or media.kind not in {"movie", "tv"}:
@@ -383,17 +407,31 @@ class Organizer:
                 "indexed": verified is not None,
             })
 
-    def finish(self, result, current, record_metadata=None, record_name=None):
+    def finish(self, result, current, record_metadata=None, record_name=None, *, sync_paths=False):
         self.load()
         seen, shared, moved_sources = set(), defaultdict(set), defaultdict(set)
         rows = sorted(self.entries, key=lambda row: (row[0], row[1].name))
+        ambiguous = set()
+        identities = {}
+        if sync_paths:
+            locations = {}
+            for relative, item, value in rows:
+                if not current():
+                    result.cancelled = True
+                    return
+                if value not in identities:
+                    identities[value] = self.identity(value)
+                identity = identities[value]
+                location = (relative, item.name)
+                if identity and locations.setdefault(identity, location) != location:
+                    ambiguous.add(identity)
         for index, (relative, item, value) in enumerate(rows, 1):
             if self.progress and (index == 1 or index % 10 == 0 or index == len(rows)):
                 self.progress(index, len(rows))
             if not current():
                 result.cancelled = True
                 break
-            identity = self.identity(value)
+            identity = identities[value] if sync_paths else self.identity(value)
             if not identity:
                 result.invalid += 1
                 continue
@@ -401,6 +439,10 @@ class Organizer:
                 continue
             seen.add(identity)
             old_paths = self.index.get(identity, [])
+            if identity in ambiguous:
+                # Multiple cloud locations cannot establish a unique inventory row.
+                self._conflict(result, "duplicate_reference", relative, item, value)
+                continue
             if len(old_paths) > 1:
                 self._conflict(result, "duplicate_reference", relative, item, value, old_paths,
                                record_metadata=record_metadata, record_name=record_name)
@@ -424,8 +466,11 @@ class Organizer:
                 target = (self.account, *desired)
             elif old:
                 target = old
+                if sync_paths:
+                    parent = synced_parent(relative, item.name, old)
+                    target = (self.account, *parent, old[-1])
                 if iso and not old[-1].lower().endswith(".iso.strm"):
-                    target = (*old[:-1], old[-1][:-5] + ".iso.strm")
+                    target = (*target[:-1], old[-1][:-5] + ".iso.strm")
             else:
                 target = (self.account, *relative, output_name(item.name))
             if not all(safe_name(p) for p in target):

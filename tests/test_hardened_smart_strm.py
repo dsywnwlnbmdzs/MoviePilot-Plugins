@@ -63,6 +63,65 @@ class NamingTests(unittest.TestCase):
         obj.finish(result, lambda: True, record_metadata=meta.__setitem__)
         return result, meta
 
+    def full_scan(self, folders, filename, *, mode="normal", duplicate=False, incomplete=False):
+        listing = {}
+        for i, folder in enumerate(folders):
+            listing[i] = [types.SimpleNamespace(name=folder, id=str(i+1), is_directory=True)]
+        listing[len(folders)] = [self.item(filename)]
+        if duplicate:
+            listing[0].append(self.item(filename))
+        reader = types.SimpleNamespace(
+            refresh_directories=lambda: None,
+            resolve_directory=lambda path, create=False: types.SimpleNamespace(checked=True, directory_id="0"),
+            list_directory=lambda path: types.SimpleNamespace(
+                checked=not (incomplete and int(path) == len(folders)), files=listing[int(path)]))
+        reference = types.SimpleNamespace(proxy_identifier="pickcode",
+            reference_values=lambda item: {"pickcode": item.id})
+        return scan.scan_account(reader=reader, reference=reference, provider=self.provider,
+            key=KEY, root=self.root, cloud_root="/library", origin=self.origin,
+            route="d", extensions=[".iso", ".mkv"], still_current=lambda: True,
+            organizer=self.organizer(mode, recognize=False))
+
+    def test_full_scan_relocates_anime_and_subtitle_once(self):
+        folders = ("动漫", "作品", "Season 01")
+        old = self.put(("Drive-115", "电视剧", *folders, "E01.strm"), self.value("disc1"))
+        subtitle = old.with_suffix(".zh.srt")
+        subtitle.write_text("sub")
+        dest = self.root.joinpath("Drive-115", *folders, old.name)
+        self.assertEqual(self.full_scan(folders, "E01.mkv", mode="preview").updated, 1)
+        self.assertTrue(old.exists())
+        self.assertFalse(dest.exists())
+        self.assertEqual(self.full_scan(folders, "E01.mkv").updated, 1)
+        self.assertEqual(dest.read_text(), self.value("disc1"))
+        self.assertEqual(dest.with_suffix(".zh.srt").read_text(), "sub")
+        self.assertFalse(old.exists() or subtitle.exists())
+        self.assertEqual(self.full_scan(folders, "E01.mkv").unchanged, 1)
+
+    def test_full_scan_preserves_formatted_title_and_upgrades_iso(self):
+        suffix = ("作品 Example (2024)", "Season 01")
+        old = self.put(("Drive-115", "电视剧", "动漫", *suffix, "Example.2024.S01E01.strm"),
+                       self.value("disc1"))
+        folders = ("动漫", "合集", "作品", "S01")
+        self.assertEqual(self.full_scan(folders, "raw.iso").updated, 1)
+        dest = self.root.joinpath("Drive-115", "动漫", "合集", *suffix, "Example.2024.S01E01.iso.strm")
+        self.assertEqual(dest.read_text(), self.value("disc1", iso=True))
+        self.assertFalse(old.exists())
+        self.assertEqual(self.full_scan(folders, "raw.iso").unchanged, 1)
+
+    def test_full_scan_refuses_incomplete_or_ambiguous_source(self):
+        old = self.put(("Drive-115", "电视剧", "A.strm"), self.value("disc1"))
+        self.assertEqual(self.full_scan(("动漫",), "A.mkv", incomplete=True).read_failed, 1)
+        self.assertEqual(self.full_scan(("动漫",), "A.mkv", duplicate=True).conflicts, 1)
+        self.assertTrue(old.exists())
+        self.assertFalse((self.root / "Drive-115" / "动漫").exists())
+
+    def test_full_scan_keeps_both_when_destination_occupied(self):
+        old = self.put(("Drive-115", "电视剧", "A.strm"), self.value("disc1"))
+        dest = self.put(("Drive-115", "动漫", "A.strm"), "manual")
+        self.assertEqual(self.full_scan(("动漫",), "A.mkv").conflicts, 1)
+        self.assertEqual(dest.read_text(), "manual")
+        self.assertEqual(old.read_text(), self.value("disc1"))
+
     def test_movie_collection_and_quality(self):
         target = smart.smart_path(self.relative, self.original, self.movie)
         self.assertEqual(target, ("电影", "Avatar Collection",

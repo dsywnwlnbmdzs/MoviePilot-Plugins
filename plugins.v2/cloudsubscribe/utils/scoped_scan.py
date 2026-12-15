@@ -268,6 +268,6 @@ def scan_account(*, reader, reference, provider, key, root, cloud_root, origin, 
         if not still_current():
             result.cancelled = True
         else:
-            organizer.finish(result, still_current, record_metadata, record_name)
+            organizer.finish(result, still_current, record_metadata, record_name, sync_paths=True)
     report()
     return result
