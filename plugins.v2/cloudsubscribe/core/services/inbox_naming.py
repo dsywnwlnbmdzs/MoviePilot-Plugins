@@ -63,7 +63,7 @@ class InboxNamer:
                 year, kind = value["year"], value["media_type"]
                 if (not isinstance(title, str) or not title.strip()
                         or not isinstance(original, str) or not original.strip()
-                        or not isinstance(year, str) or not re.fullmatch(r"(?:18|19|20|21)\\d{2}", year)
+                        or not isinstance(year, str) or not re.fullmatch(r"(?:18|19|20|21)\d{2}", year)
                         or kind not in {"movie", "tv", "anime"}):
                     raise NamingRejected("invalid_ai_identity")
                 for field in ("season", "episode"):
