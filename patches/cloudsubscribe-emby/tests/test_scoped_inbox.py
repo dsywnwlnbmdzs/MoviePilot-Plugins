@@ -44,6 +44,11 @@ class Mutation:
             if path != '/in' and self.r.ids.get(path) == str(file_id) and not files:
                 del self.r.files[path]
                 del self.r.ids[path]
+                parent = path.rsplit('/', 1)[0] or '/'
+                name = path.rsplit('/', 1)[-1]
+                if parent in self.r.files:
+                    self.r.files[parent] = [item for item in self.r.files[parent]
+                                            if not (item.is_directory and item.name == name)]
                 return True
         return False
 
