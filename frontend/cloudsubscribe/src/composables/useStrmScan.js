@@ -34,31 +34,48 @@ export function useStrmScan(api, busy, task = "scan") {
   const state = reactive({ open: false, data: null, notice: "", seconds: 0 })
   let generation = 0
   let timer, clock
+  let clockOrigin = 0
   let monitorTimer
   let monitorGeneration = 0
   let monitorInFlight = false
+  function stopClock() {
+    clearInterval(clock)
+    clock = undefined
+  }
   function stop() {
     generation++
     clearTimeout(timer)
-    clearInterval(clock)
+    stopClock()
     clearInterval(monitorTimer)
+    monitorTimer = null
     monitorGeneration++
     if (busy.value === task || busy.value === statusAction) busy.value = ""
   }
   onBeforeUnmount(stop)
 
   function show(data) {
+    const continuing = clock !== undefined && state.data?.started_at === data.started_at
     state.data = data
     state.notice = ""
-    state.seconds = Math.floor((data.elapsed_ms || 0) / 1000)
-    if (data.status === "running") {
-      const elapsed = Math.max(0, data.elapsed_ms || 0)
-      const since = Date.now()
-      clearInterval(clock)
+    const elapsed = Math.max(0, Number(data.elapsed_ms) || 0)
+    if (data.status !== "running") {
+      // Freeze the server result without stopping the inbox status monitor.
+      stopClock()
+      state.seconds = Math.floor(elapsed / 1000)
+      return
+    }
+    const now = performance.now()
+    if (continuing) {
+      // Snapshots may stay unchanged between progress events.
+      clockOrigin = Math.min(clockOrigin, now - elapsed)
+    } else {
+      stopClock()
+      clockOrigin = now - elapsed
       clock = setInterval(() => {
-        state.seconds = Math.floor((elapsed + Date.now() - since) / 1000)
+        state.seconds = Math.floor((performance.now() - clockOrigin) / 1000)
       }, 1000)
     }
+    state.seconds = Math.floor((now - clockOrigin) / 1000)
   }
 
   async function read(action) {
@@ -103,6 +120,7 @@ export function useStrmScan(api, busy, task = "scan") {
       monitorGeneration++
     }
     const id = ++generation
+    stopClock()
     busy.value = action
     Object.assign(state, { open: true, data: null, seconds: 0, notice: "" })
     let pending = action === task
