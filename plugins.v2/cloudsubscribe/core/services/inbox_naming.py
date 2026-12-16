@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 
 from .strm_naming import english_title
 from ...utils.bt_naming import (NamingRejected, evidence, identity_prefix, is_standard,
