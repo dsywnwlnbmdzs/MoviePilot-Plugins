@@ -22,7 +22,7 @@ class UnifiedContracts(unittest.TestCase):
         match = re.search(r'^\s*plugin_version\s*=\s*"([^"]+)"', source, re.M)
         self.assertIsNotNone(match)
         self.assertEqual(match.group(1), expected)
-        self.assertEqual(expected, "1.7.23")
+        self.assertEqual(expected, "1.7.24")
 
     @unittest.skipUnless(sys.version_info >= (3, 14), "full syntax check runs inside Python 3.14 candidate")
     def test_runtime_python_syntax(self):
@@ -58,6 +58,11 @@ class UnifiedContracts(unittest.TestCase):
         self.assertIn('InboxNamer(config.get("auto_inbox_ai_prompt"))', inbox)
         self.assertIn('system = inbox_system_prompt(prompt)', naming)
         self.assertIn('self._request(source, tags, notes, self.prompt)', naming)
+        self.assertIn('def identify(self, source)', naming)
+        self.assertIn('namer.identify(name)', inbox)
+        self.assertIn('media_target(owner, handler, candidate, subscriptions, namer)', inbox)
+        self.assertIn('AI is the primary identity extractor', inbox)
+
         self.assertIn('key: "auto_inbox_ai_prompt"', fields)
         self.assertNotIn('auto_inbox_ai_naming', fields)
         self.assertIn('type: "prompt-dialog"', fields)
