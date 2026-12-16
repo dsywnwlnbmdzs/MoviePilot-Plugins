@@ -4,7 +4,7 @@ from types import SimpleNamespace as NS
 import pytest
 from isolated_package import load_module
 _module = load_module("utils.scoped_inbox")
-globals().update({k: getattr(_module, k) for k in ("InboxRejected", "roots", "discover", "observe", "move_verified", "exact_title", "offline_clear")})
+globals().update({k: getattr(_module, k) for k in ("InboxRejected", "roots", "discover", "observe", "move_verified", "exact_title", "offline_clear", "cleanup_empty_parents")})
 
 @dataclass
 class File:
@@ -38,6 +38,15 @@ class Mutation:
         self.r.files[dest].append(item)
         if self.fault=='error': raise RuntimeError('transport')
         return item
+
+    def delete_file(self, file_id):
+        for path, files in list(self.r.files.items()):
+            if path != '/in' and self.r.ids.get(path) == str(file_id) and not files:
+                del self.r.files[path]
+                del self.r.ids[path]
+                return True
+        return False
+
 
 def candidate(r): return discover(r,P('/in'),{'.mkv'},current=lambda:True)[0]
 def move(r,m,c=None,name='Show - S01E01.mkv',target='/media/TV',current=lambda:True):
@@ -127,3 +136,30 @@ def test_hourly_observation_can_stabilize():
     assert ready == [candidate]
     ready, state = _module.observe([candidate], state, 12000, max_gap_seconds=7260)
     assert not ready
+
+
+def test_cleanup_empty_nested_directories_never_removes_inbox_root():
+    r=Reader()
+    r.files['/in']=[File('30','old',is_directory=True)]
+    r.ids['/in/old']='30'
+    r.files['/in/old']=[File('31','empty',is_directory=True)]
+    r.ids['/in/old/empty']='31'
+    r.files['/in/old/empty']=[]
+    m=Mutation(r)
+    removed=cleanup_empty_parents(r,m,P('/in/old/empty'),P('/in'),lambda:True)
+    assert removed == ['/in/old/empty','/in/old']
+    assert '/in' in r.files and r.files['/in']==[]
+    assert '/in/old' not in r.files and '/in/old/empty' not in r.files
+
+
+def test_cleanup_stops_at_nonempty_directory_and_on_incomplete_listing():
+    r=Reader()
+    r.files['/in']=[File('30','folder',is_directory=True)]
+    r.ids['/in/folder']='30'
+    r.files['/in/folder']=[File('31','keep.mkv')]
+    m=Mutation(r)
+    assert cleanup_empty_parents(r,m,P('/in/folder'),P('/in'),lambda:True)==[]
+    assert r.files['/in/folder']
+    r.bad.add('/in/folder')
+    with pytest.raises(InboxRejected):
+        cleanup_empty_parents(r,m,P('/in/folder'),P('/in'),lambda:True)
