@@ -47,9 +47,8 @@ def media_target(owner, handler, candidate, subscriptions, namer=None):
     episode = positive(getattr(meta, "begin_episode", None))
     season = positive(getattr(meta, "begin_season", None))
     media_type = MediaType.TV if episode else getattr(meta, "type", None)
-    info = recognize_media(owner.chain, meta=meta, mtype=media_type,
-                           tmdb_id=explicit_id, cache=True)
-    # AI is the primary identity extractor; MP/TMDB remains the mandatory verifier.
+    # AI extracts the identity first; MP/TMDB is called once as the mandatory verifier.
+    info = None
     if namer:
         identity = namer.identify(name)
         ai_type = MediaType.TV if identity["media_type"] in {"tv", "anime"} else MediaType.MOVIE
