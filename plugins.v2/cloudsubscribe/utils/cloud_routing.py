@@ -159,6 +159,54 @@ def select_title_folder(names, canonical, title, year="", tmdb_id=""):
     return matched[0]
 
 
+_COLLECTION_SUFFIX = re.compile(
+    r"(?:\s*[(（]\s*(?:系列|合集|collection)\s*[)）]|\s*(?:系列|合集)|\s+collection)$", re.I
+)
+
+
+def _collection_label(name):
+    label = _COLLECTION_SUFFIX.sub("", name.strip()).strip()
+    if _normalized(label) in {"james bond", "詹姆斯·邦德", "詹姆斯邦德", "007", "007:詹姆斯·邦德", "007系列电影"}:
+        return "007"
+    return label.replace(":", "：")
+
+
+def movie_collection_folder(media):
+    """Only TMDB movie membership may introduce a collection, never a title prefix."""
+    if media_kind(media) != "movie":
+        return None
+    detail = getattr(media, "tmdb_info", None)
+    member = detail.get("belongs_to_collection") if isinstance(detail, dict) else None
+    if not isinstance(member, dict):
+        return None
+    ident, name = member.get("id"), member.get("name")
+    if not re.fullmatch(r"[1-9][0-9]*", str(ident)) or not isinstance(name, str):
+        return None
+    projected = getattr(media, "collection_id", None)
+    if projected and str(projected) != str(ident):
+        return None
+    label = _collection_label(name)
+    folder = label + "（系列）"
+    if not _safe_name(label) or len(folder.encode("utf-8")) > 255:
+        return None
+    return folder
+
+
+def collection_path(media, relative_name, existing=()):
+    """Preserve explicit nested templates and each movie's own folder."""
+    path = PurePosixPath(relative_name)
+    if len(path.parts) != 2 or path.is_absolute() or ".." in path.parts:
+        return path
+    folder = movie_collection_folder(media)
+    if not folder or _COLLECTION_SUFFIX.search(path.parts[0]):
+        return path
+    matches = [name for name in existing if _safe_name(name) and _COLLECTION_SUFFIX.search(name)
+               and _normalized(_collection_label(name)) == _normalized(_collection_label(folder))]
+    if len(matches) > 1:
+        raise ValueError("存在多个匹配的电影系列目录，请确认后重试")
+    return PurePosixPath(matches[0] if matches else folder) / path
+
+
 def resolve_relative(route, cloud_root, media, category, relative_name, season, list_dirs):
     """Return one relative path for cloud writes and local STRM mirrors."""
     relative = PurePosixPath(relative_name)
@@ -167,9 +215,16 @@ def resolve_relative(route, cloud_root, media, category, relative_name, season, 
         raise ValueError("无效的媒体命名路径")
     parts = list(relative.parts)
     base = category_parts(route, media, category)
-    if route["reuse"] and len(parts) >= 2 and media_kind(media, category) != "unknown":
-        parent = PurePosixPath(cloud_root).joinpath(*base)
-        names = list_dirs(parent)
+    reuse = route["reuse"] and len(parts) >= 2 and media_kind(media, category) != "unknown"
+    parent = PurePosixPath(cloud_root).joinpath(*base)
+    names = list_dirs(parent) if reuse else []
+    grouped = collection_path(media, relative, names)
+    if grouped != relative and _normalized(base[-1]) != _normalized(grouped.parts[0]):
+        folder = grouped.parts[0]
+        base += (folder,)
+        # A missing collection is created by the normal move, never by lookup.
+        names = list_dirs(parent / folder) if folder in names else []
+    if reuse:
         parts[0] = select_title_folder(
             names, parts[0], getattr(media, "title", ""),
             getattr(media, "year", ""), getattr(media, "tmdb_id", ""))

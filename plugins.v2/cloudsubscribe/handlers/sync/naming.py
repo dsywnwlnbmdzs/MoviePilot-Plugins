@@ -1,7 +1,7 @@
 """媒体文件命名、目标分类路径计算与资源扫描服务。"""
 
 import copy
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from app.core.context import MediaInfo
@@ -37,7 +37,7 @@ from ...core.media import media_identity
 from ...utils import FileMatcher, MediaFileParser
 from .baseline import normalize_platform_cache_key
 from ...utils.episodes import format_episode_ranges
-from ...utils.cloud_routing import (DEFAULTS, media_kind, resolve_relative,
+from ...utils.cloud_routing import (DEFAULTS, collection_path, media_kind, resolve_relative,
                                    subscription_season_candidates)
 from .utils import (
     is_upgrade_backup_name,
@@ -188,6 +188,10 @@ class SyncNamingService(OwnerDelegator):
                 self._resolve_classification_category(subscribe, effective_media),
                 relative_name, season, list_dirs,
             )
+        else:
+            grouped = collection_path(effective_media, relative_name)
+            if grouped != PurePosixPath(relative_name) and classified_root.name != grouped.parts[0]:
+                relative_name = grouped
         return classified_root / Path(relative_name)
 
     def _platform_target_file(

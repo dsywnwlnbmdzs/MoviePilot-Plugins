@@ -33,6 +33,54 @@ class CloudRoutingTest(unittest.TestCase):
             with self.subTest(unsafe=unsafe), self.assertRaises(ValueError):
                 self.settings(cloud_route_115_anime=unsafe)
 
+    def test_bond_collection_preserves_each_movie_and_iso(self):
+        for title, year, name in [
+            ("大战皇家赌场", 2006, "James Bond Collection"),
+            ("大破量子危机", 2008, "007（系列）"),
+            ("大破天幕杀机", 2012, "007 (系列)"),
+            ("幽灵党", 2015, "007系列"),
+            ("无暇赴死", 2021, "007（系列）"),
+        ]:
+            movie = NS(type="电影", title="007：" + title, year=year,
+                       tmdb_info={"belongs_to_collection": {"id": 645, "name": name}})
+            original = f"{movie.title} ({year})/{title}.iso"
+            expected = PurePosixPath("007（系列）") / original
+            self.assertEqual(r.collection_path(movie, original), expected)
+            self.assertEqual(r.collection_path(movie, expected), expected)
+            calls = []
+            result = r.resolve_relative(self.settings(), "/媒体", movie, "", original, None,
+                                        lambda path: calls.append(str(path)) or [])
+            self.assertEqual(result, "电影" / expected)
+            self.assertEqual(calls, ["/媒体/电影"])
+
+    def test_reuse_series_before_title_lookup(self):
+        movie = NS(type="movie", title="敢死队", year=2010,
+                   tmdb_info={"belongs_to_collection": {"id": 42, "name": "敢死队（系列）"}})
+        route = self.settings(cloud_route_115_subcategories=True)
+        dirs = {"/媒体/电影/动作": ["敢死队 (系列)", "敢死队 (2010)"],
+                "/媒体/电影/动作/敢死队 (系列)": ["敢死队"]}
+        def resolve():
+            return r.resolve_relative(route, "/媒体", movie, "动作", "敢死队 (2010)/a.mkv",
+                                      None, lambda path: dirs[str(path)])
+        self.assertEqual(str(resolve()), "电影/动作/敢死队 (系列)/敢死队/a.mkv")
+        dirs["/媒体/电影/动作"].append("敢死队（系列）")
+        with self.assertRaises(ValueError):
+            resolve()
+
+    def test_collection_requires_confirmed_safe_movie_membership(self):
+        original = PurePosixPath("007：幽灵党 (2015)/a.iso")
+        for value in (None, {}, {"id": 0, "name": "007"}, {"name": "007"},
+                      {"id": 1, "name": "../目录"}, {"id": 2, "name": "x" * 256}):
+            movie = NS(type="movie", tmdb_info={"belongs_to_collection": value})
+            self.assertEqual(r.collection_path(movie, original), original)
+        movie = NS(type="movie", tmdb_info={"belongs_to_collection": {"id": 1, "name": "007"}})
+        custom = "手动指定/" + str(original)
+        self.assertEqual(str(r.collection_path(movie, custom)), custom)
+        movie.type = "电视剧"
+        self.assertEqual(r.collection_path(movie, original), original)
+        movie.type, movie.collection_id = "movie", 2
+        self.assertEqual(r.collection_path(movie, original), original)
+
     def test_existing_title_and_season(self):
         media = NS(type="电视剧", genre_ids=[16], title="示例动画", year=2020, tmdb_id=123)
         dirs = {"/媒体/动漫": ["示例动画"], "/媒体/动漫/示例动画": ["Season 01"]}
