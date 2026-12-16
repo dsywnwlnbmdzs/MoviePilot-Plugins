@@ -17,6 +17,14 @@ def safe_name(value):
             and len(value.encode("utf-8")) <= 255)
 
 
+def safe_cloud_source(value):
+    # A cloud source may exceed the local filesystem's UTF-8 byte limit.
+    return (isinstance(value, str) and bool(value.strip()) and value not in {".", ".."}
+            and "/" not in value and "\\" not in value
+            and not any(ord(c) < 32 or ord(c) == 127 for c in value)
+            and len(value.encode("utf-8")) <= 1024)
+
+
 def root_path(value):
     if not isinstance(value, str) or not value.startswith("/"):
         raise InboxRejected("Explicit cloud directory required")
@@ -75,7 +83,8 @@ def discover(reader, inbox, extensions, *, current, max_entries=3000, max_depth=
         parent, listing, depth = queue.pop()
         for item in listing:
             count += 1
-            if count > max_entries or not item.id or not safe_name(item.name):
+            if (count > max_entries or not item.id
+                    or not (safe_name(item.name) if item.is_directory else safe_cloud_source(item.name))):
                 raise InboxRejected("Unsafe or incomplete inbox listing")
             if item.is_directory:
                 if depth >= max_depth or str(item.id) in visited:
@@ -138,6 +147,42 @@ def offline_clear(snapshot):
             and isinstance(snapshot.get("tasks"), list)
             and all(isinstance(task, dict) and task.get("state") in {"completed", "failed"}
                     for task in snapshot["tasks"]))
+
+
+
+def cleanup_empty_parents(reader, mutation, parent, inbox, current, *, max_depth=16):
+    """Remove only confirmed-empty descendants, never the configured inbox root."""
+    removed = []
+    directory = PurePosixPath(parent)
+    root = PurePosixPath(inbox)
+    if not directory.is_relative_to(root) or directory == root:
+        return removed
+    depth = 0
+    while directory != root and depth < max_depth:
+        depth += 1
+        if not current():
+            break
+        directory_id, children = entries(reader, directory)
+        if directory_id is None:
+            directory = directory.parent
+            continue
+        if children:
+            break
+        if not current():
+            break
+        try:
+            deleted = mutation.delete_file(directory_id)
+        except Exception:
+            break
+        if not deleted:
+            break
+        reader.refresh_directories()
+        remaining_id, remaining = entries(reader, directory)
+        if remaining_id is not None or remaining:
+            break
+        removed.append(str(directory))
+        directory = directory.parent
+    return removed
 
 
 def move_verified(reader, mutation, candidate, inbox, media, target_dir, target_name, current):

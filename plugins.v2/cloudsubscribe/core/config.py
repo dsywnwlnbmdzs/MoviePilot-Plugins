@@ -15,19 +15,26 @@ from app.log import logger
 from app.schemas.types import MediaType
 
 from .media import tmdb_id_of
-from ..utils.account_strm import enabled as scoped_enabled
+from ..utils.account_strm import enabled as scoped_enabled, playback_origin
+from ..utils.bt_naming import DEFAULT_INBOX_PROMPT, normalize_inbox_prompt
 
 DEFAULT_AUTO_SUBSCRIBE_USERNAME = "网盘订阅助手"
 
 
 def apply_local_media_defaults(config):
-    """Use the deployment's shared STRM mount and private playback port."""
+    """Keep the managed mount and listener, allow a client-reachable origin."""
     import os
     if os.getenv("MP_HARDENED") == "1" and os.getenv("CS_SCOPED_STRM") == "1":
+        base = str(config.get("strm_base_url") or "").strip().rstrip("/")
+        if base in {"", "http://172.17.0.1:9527", "http://moviepilot:9527"}:
+            base = os.getenv("CS_STRM_DEFAULT_ORIGIN", "").strip() or "http://moviepilot:9527"
+            # Loopback is not a usable common origin for two containers.
+            if base == "http://127.0.0.1:9527":
+                base = "http://moviepilot:9527"
         config.update({
             "local_resource_path": "/strm",
             "strm_generate_enabled": True,
-            "strm_base_url": "http://moviepilot:9527",
+            "strm_base_url": playback_origin(base, 9527),
             "strm_proxy_enabled": True,
             "strm_proxy_port": 9527,
             "strm_proxy_route": "d",
@@ -58,6 +65,10 @@ class UIConfig:
             "webhook_method": "POST",
             "webhook_timeout": 10,
             "cron": "30 2,10,18 * * *",
+            "scheduled_subscribe_enabled": True,
+            "subscribe_release_gate_enabled": True,
+            "subscribe_cooldown_enabled": True,
+            "subscribe_cooldown_hours": 3,
             "auto_subscribe_enabled": False,
             "auto_subscribe_onlyonce": False,
             "auto_subscribe_cron": "0 8 * * *",
@@ -141,6 +152,8 @@ class UIConfig:
             "cloud_drive": "115",
             "organize_after_transfer": True,
             "auto_inbox_enabled": False,
+            "auto_inbox_ai_naming": True,
+            "auto_inbox_ai_prompt": DEFAULT_INBOX_PROMPT,
             "auto_inbox_interval_minutes": 5,
             "organize_subtitles": True,
             "subtitle_traditional_to_simplified": False,
@@ -151,6 +164,8 @@ class UIConfig:
             "anime_pack_preferred": True,
             "offline_timeout": 30,
             "strm_generate_enabled": True,
+            "strm_smart_naming_enabled": False,
+            "strm_filemanager_sync_enabled": False,
             "nfo_scrape_enabled": False,
             "image_scrape_enabled": False,
             "strm_base_url": "http://172.17.0.1:9527",
@@ -217,6 +232,8 @@ class UIConfig:
             "anime_pack_preferred": True,
             "offline_timeout": 30,
         }
+        from ..utils.scoped_reconcile import scan_defaults
+        config.update(scan_defaults())
         try:
             dynamic_defaults = cls.collect_definitions_defaults()
             for key, val in dynamic_defaults.items():
@@ -234,7 +251,7 @@ class UIConfig:
         try:
             from ..drive.scanner import DriverRegistry
             for driver_cls in DriverRegistry.get_definitions():
-                for group in driver_cls.get_config_groups():
+                for group in DriverRegistry.config_groups(driver_cls):
                     for field in group.fields:
                         cls._extract_field_default(defaults, field)
         except Exception as error:
@@ -396,8 +413,14 @@ class UIConfig:
         if not isinstance(target, dict):
             return {}
         import re
+        from ..utils.cloud_routing import validate_config as validate_cloud_routing
+        validate_cloud_routing(target)
         from ..utils.scoped_inbox import inbox_interval
         target["auto_inbox_interval_minutes"] = inbox_interval(target.get("auto_inbox_interval_minutes"))
+        target["auto_inbox_ai_naming"] = True  # AI naming is part of inbox organization, not an optional mode
+        target["auto_inbox_ai_prompt"] = normalize_inbox_prompt(target.get("auto_inbox_ai_prompt"))
+        from ..utils.subscription_schedule import cooldown_hours
+        target["subscribe_cooldown_hours"] = cooldown_hours(target.get("subscribe_cooldown_hours", 3))
         current_year = datetime.datetime.now().year
         current_month = datetime.datetime.now().month
 

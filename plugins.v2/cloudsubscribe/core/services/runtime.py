@@ -714,6 +714,10 @@ class SyncRuntimeService(OwnerDelegator):
                     started_at=time.time(),
                 )
                 try:
+                    cooldown_key = getattr(subscribe, "_cloudsubscribe_cooldown_key", None)
+                    cooldowns = getattr(self, "_scheduled_subscribe_cooldowns", None)
+                    if cooldown_key is not None and cooldowns is not None:
+                        cooldowns.mark(cooldown_key)
                     if getattr(subscribe, "type", "") == MediaType.MOVIE.value:
                         task_count = self._sync_handler.process_movie_subscribe(
                             subscribe=subscribe,

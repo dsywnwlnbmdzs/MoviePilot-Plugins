@@ -20,6 +20,7 @@ class CloudSubscribeDataStore:
     CONFIG_MIGRATION_KEY = "config_migrated_from_platform"
     RUNTIME_KEYS = {
         "account_info_cache",
+        "scoped_strm_last_scan",
     }
 
     def __init__(self, owner):
@@ -95,6 +96,8 @@ class CloudSubscribeDataStore:
             )
         if key == "account_info_cache":
             return self.repositories.account.load_all()
+        if key == "scoped_strm_last_scan":
+            return self.repositories.meta.get(key)
         if key.endswith("_auth_session"):
             return self.repositories.auth.load_provider(
                 self._auth_provider(key)
@@ -118,6 +121,8 @@ class CloudSubscribeDataStore:
             )
         elif key == "account_info_cache":
             self.repositories.account.replace_all(value or {})
+        elif key == "scoped_strm_last_scan":
+            self.repositories.meta.set(key, value or {})
         elif key.endswith("_auth_session"):
             self.repositories.auth.save_provider(
                 self._auth_provider(key), value or {}

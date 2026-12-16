@@ -12,7 +12,7 @@ import pytz
 from app.core.config import settings
 from app.core.metainfo import MetaInfo
 from app.log import logger
-from app.schemas.types import MediaType, NotificationType
+from app.schemas.types import ChainEventType, EventType, MediaType, NotificationType
 
 from .. import CloudDriveCapability, OwnerDelegator
 from ..config import UIConfig
@@ -26,6 +26,7 @@ from ...search.types import (
 )
 from ...utils.cache import create_platform_ttl_cache
 from ...utils.strm import StrmGenerator
+from ...utils.account_strm import enabled as scoped_enabled, playback_origin
 
 
 def _display_catalog() -> dict:
@@ -360,6 +361,8 @@ class PageApi(OwnerDelegator):
             port = int(config.get("strm_proxy_port", 0) or 0)
         except (TypeError, ValueError):
             port = 0
+        if scoped_enabled():
+            return playback_origin(config.get("strm_base_url"), port), "{base_url}/{scoped_path}"
         template = str(
             config.get("strm_url_template") or StrmGenerator.DEFAULT_TEMPLATE
         )
@@ -385,6 +388,7 @@ class PageApi(OwnerDelegator):
             "base_url": base_url,
             "file_name": "示例剧集.S01E01.mkv",
             "file_path": "/电视剧/示例剧集 (2026)/Season 01/示例剧集.S01E01.mkv",
+            "scoped_path": "d/v1/115/<账号签名>/<文件标识>/<签名>",
         }
         for variable in self._strm_variables():
             values.setdefault(variable, f"<{variable}>")
@@ -478,6 +482,7 @@ class PageApi(OwnerDelegator):
                         getattr(self, "_enable_cloud_upgrade", False)
                     ),
                     "strm_variables": self._strm_variables(),
+                    "strm_smart_naming_supported": scoped_enabled(),
                     "strm_proxy_template": StrmGenerator.proxy_template(
                         self._strm_proxy_identifier(), self._strm_proxy_route()
                     ),
@@ -505,6 +510,7 @@ class PageApi(OwnerDelegator):
             )
             if normalized_scope == "base":
                 from ..checkin_manager import get_checkin_schemas
+                # Use the module-level scoped_enabled in every options scope.
                 provider_map = {p.key: p for p in providers}
                 cloud_drives = []
                 for def_cls in DriverRegistry.get_definitions():
@@ -537,6 +543,9 @@ class PageApi(OwnerDelegator):
                     "data": {
                         **_display_catalog(),
                         "defaults": UIConfig.normalize_config(UIConfig.get_default_config()),
+                        "scoped_strm_enabled": scoped_enabled(),
+                        "filemanager_sync_supported": (hasattr(EventType, "StorageChanged")
+                                                       and hasattr(ChainEventType, "StorageDeleting")),
                         "mediaservers": UIConfig.get_media_server_options(),
                         "checkin_schemas": get_checkin_schemas(),
                         "cloud_drives": cloud_drives,

@@ -1,5 +1,6 @@
 """STRM 播放代理：短链跳转，以及需要认证请求头的网盘流式中转。"""
 
+import hmac
 import json
 import re
 import socket
@@ -23,7 +24,10 @@ from starlette import status
 
 from .. import CloudDriveCapability, CloudFile, OwnerDelegator
 from ...utils.strm import StrmGenerator
-from ...utils.account_strm import enabled as scoped_enabled, resolve_path, ScopeError
+from ...utils.account_strm import enabled as scoped_enabled, resolve_path, ScopeError, binding
+from ...drive.p115.native_open import NativeOpenPlayback, NativeOpenError, cookie_account
+
+_NATIVE_OPEN_PLAYBACK = NativeOpenPlayback()
 
 
 _RELAY_CHUNK_SIZE = 4 * 1024 * 1024
@@ -59,20 +63,26 @@ def _needs_relay(download_headers: Any) -> bool:
     )
 
 
-def _p115_playback_user_agent(request_headers):
-    """Use the actual consumer UA, never guess a different device identity."""
+def _p115_playback_user_agent(request_headers, *, redirect_only=False):
+    """Keep an empty consumer UA empty for 302; relay may use its own UA."""
     values = [str(value) for key, value in (request_headers or {}).items()
               if str(key).lower() == "user-agent"]
-    if len(values) != 1 or not values[0] or len(values[0]) > 1024 or any(
+    if not values or values == [""]:
+        return "", "" if redirect_only else "CloudSubscribe/1.0"
+    if len(values) != 1 or len(values[0]) > 1024 or any(
             ord(c) < 32 or ord(c) == 127 or ord(c) > 255 for c in values[0]):
+        if redirect_only:
+            raise ValueError("Invalid playback user-agent")
         return "", "CloudSubscribe/1.0"
     return values[0], values[0]
 
 
-def _p115_needs_relay(url, download_headers, consumer_ua):
+def _p115_needs_relay(url, download_headers, consumer_ua, *, redirect_only=False):
     """A redirect is safe only if the recipient already has every required header."""
     headers = {str(k).lower(): str(v) for k, v in (download_headers or {}).items()}
-    flags = parse_qs(urlsplit(url).query).get("f", [])
+    flags = parse_qs(urlsplit(url).query, keep_blank_values=True).get("f", [""])
+    if redirect_only and flags not in ([""], ["0"], ["1"], ["3"]):
+        raise ValueError("Invalid 115 download authorization flags")
     if "3" in flags and not headers.get("cookie"):
         raise ValueError("115 download cookie missing")
     if "1" in flags or "3" in flags:
@@ -80,7 +90,7 @@ def _p115_needs_relay(url, download_headers, consumer_ua):
             raise ValueError("115 download user-agent missing")
     return (any(key != "user-agent" for key in headers)
             or ("user-agent" in headers and headers["user-agent"] != consumer_ua)
-            or not consumer_ua)
+            or (not consumer_ua and not redirect_only))
 
 
 class _RelayAbort(Exception):
@@ -789,6 +799,7 @@ class StrmProxyApi(OwnerDelegator):
             self, params: Mapping[str, Any], method: str = "GET",
             request_headers: Optional[Mapping[str, str]] = None, *,
             scoped_path: Optional[str] = None, force_relay: bool = False,
+            redirect_only: bool = False,
     ) -> ProxyResult:
         """按参数解析文件；需要认证头的网盘走中转，其余网盘继续跳转。"""
         if not self._proxy_enabled:
@@ -821,23 +832,59 @@ class StrmProxyApi(OwnerDelegator):
             drive_key = str(getattr(self, "_cloud_drive_key", "") or
                             (getattr(self, "_applied_config", None) or {}).get("cloud_drive", ""))
             provider = getattr(self, "_cloud_drive", None)
-        # A newly registered provider/client must never reuse a previous account's tail cache.
-        cache_scope = getattr(provider, "playback_scope", None)
-        file_key = (f"{drive_key}:{cache_scope}" if cache_scope else drive_key,
-                    str(getattr(file_item, "id", "") or ""))
-        cached = _tail_cache().hit(file_key, str(method).upper(), request_headers)
-        if cached is not None:
-            return cached
+        # OpenAPI is deliberately scoped to the authenticated 115 account only.
+        config = getattr(self, "_applied_config", None) or {}
+        use_native = drive_key == "115" and config.get("p115_playback_mode") == "mp_openapi"
         scoped_115 = scoped_enabled() and drive_key == "115"
-        consumer_ua, download_ua = _p115_playback_user_agent(request_headers)
+        if use_native and (not scoped_115 or not hardened_downloads()):
+            return error_result("MP OpenAPI 播放需要强化版签名 STRM 与下载域名保护",
+                                status.HTTP_503_SERVICE_UNAVAILABLE)
+        storage_id = str(config.get("p115_mp_storage_id") or "")
+        # A newly registered provider/client must never reuse a previous account's tail cache.
+        # Native OpenAPI intentionally bypasses Cookie relay tail data (also on HEAD).
+        cache_scope = getattr(provider, "playback_scope", None)
+        file_key = None if use_native else (f"{drive_key}:{cache_scope}" if cache_scope else drive_key,
+                    str(getattr(file_item, "id", "") or ""))
+        if file_key is not None and not redirect_only:
+            cached = _tail_cache().hit(file_key, str(method).upper(), request_headers)
+            if cached is not None:
+                return cached
+        try:
+            consumer_ua, download_ua = _p115_playback_user_agent(
+                request_headers, redirect_only=redirect_only and scoped_115)
+        except ValueError:
+            logger.info("STRM_LINK_POLICY=INVALID_USER_AGENT")
+            return error_result("播放器 User-Agent 无效", status.HTTP_400_BAD_REQUEST)
 
-        def resolve_link():
+        def resolve_link(*, refresh=False):
+            if use_native:
+                account = cookie_account(downloader.manager.cookies)
+                if not hmac.compare_digest(binding(self._scoped_strm_key, "115", account),
+                                           str(provider.playback_binding or "")):
+                    raise NativeOpenError("115 已签名播放账号与当前 Cookie 不匹配")
+                result = _NATIVE_OPEN_PLAYBACK.resolve(
+                    storage_id, account, file_item.playback_values.get("pickcode"), download_ua,
+                    allow_cache=(bool(consumer_ua) or redirect_only) and not force_relay and not refresh,
+                )
+                latest = getattr(self, "_applied_config", None) or {}
+                if (latest.get("p115_playback_mode") != "mp_openapi"
+                        or str(latest.get("p115_mp_storage_id") or "") != storage_id
+                        or self._cloud_drive_registry.get("115") is not provider):
+                    raise NativeOpenError("115 播放账号配置已变更，请重新播放")
+                return result
             if scoped_115:
                 return downloader.resolve_download_link(file_item, user_agent=download_ua)
             return downloader.resolve_download_link(file_item)
 
+        if redirect_only:
+            logger.info("STRM_LINK_MODE=" + ("115_OPENAPI" if use_native else "115_COOKIE" if scoped_115 else "QUARK" if drive_key == "quark" else "OTHER"))
         try:
             url, download_headers = resolve_link()
+        except NativeOpenError as error:
+            if redirect_only:
+                logger.info("STRM_LINK_POLICY=OPENAPI_REJECTED")
+            logger.warning("115 OpenAPI 播放解析失败（无凭据输出）")
+            return error_result(str(error), status.HTTP_502_BAD_GATEWAY)
         except Exception as error:
             logger.warning(f"STRM 播放代理解析直链失败：{type(error).__name__}")
             return error_result("解析直链失败", status.HTTP_502_BAD_GATEWAY)
@@ -848,21 +895,37 @@ class StrmProxyApi(OwnerDelegator):
             validate_if_enabled(url, drive_key)
         except DownloadPolicyError:
             return error_result("网盘播放地址不在允许范围", status.HTTP_502_BAD_GATEWAY)
+        if redirect_only and scoped_115:
+            logger.info("STRM_LINK_UA=" + ("PRESENT" if download_ua else "EMPTY"))
+            params = parse_qs(urlsplit(url).query, keep_blank_values=True)
+            flags = params.get("f", [""])
+            limits = params.get("c", [""])
+            auth = ("NONE" if flags in ([""], ["0"]) else "UA" if flags == ["1"] else "COOKIE" if flags == ["3"] else "OTHER")
+            concurrency = "UNLIMITED" if limits in ([""], ["0"]) else "LIMITED"
+            logger.info("STRM_LINK_AUTH=" + auth)
+            logger.info("STRM_LINK_CONCURRENCY=" + concurrency)
         try:
-            needs_relay = (_p115_needs_relay(url, download_headers, consumer_ua)
+            needs_relay = (_p115_needs_relay(url, download_headers, consumer_ua,
+                                            redirect_only=redirect_only)
                            if scoped_115 else _needs_relay(download_headers))
         except ValueError:
             return error_result("115 播放授权所需请求头不完整", status.HTTP_502_BAD_GATEWAY)
         if needs_relay or (scoped_enabled() and force_relay):
+            if redirect_only:
+                # The Emby 302 adapter must never probe or download CDN bytes.
+                logger.info("STRM_REDIRECT_ONLY=PROVIDER_HEADERS_REQUIRED")
+                return error_result("网盘直链需要额外请求头，不能直接302", status.HTTP_409_CONFLICT)
+            if use_native:
+                logger.info("115 MP OpenAPI 播放：安全中转")
             def resolver():
-                refreshed_url, refreshed_headers = resolve_link()
+                refreshed_url, refreshed_headers = resolve_link(refresh=True)
                 validate_if_enabled(str(refreshed_url or ""), drive_key)
                 if scoped_115:
                     _p115_needs_relay(str(refreshed_url or ""), refreshed_headers, consumer_ua)
                 return refreshed_url, refreshed_headers
             return self._relay_result(url, download_headers, method, request_headers,
                                       resolver, file_key)
-        logger.info("STRM 播放代理返回跳转")
+        logger.info("115 MP OpenAPI 播放：302 直连" if use_native else "STRM 播放代理返回跳转")
         return self._redirect_result(url, file_item.name, method)
 
     def _relay_result(self, url: str, download_headers: Mapping[str, str], method: str,

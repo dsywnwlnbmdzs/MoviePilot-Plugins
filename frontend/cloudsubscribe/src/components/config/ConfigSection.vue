@@ -137,6 +137,18 @@
                       :rebuildable="Boolean(field.rebuild)"
                       @refresh="emit('refresh-account', field.accountKey)"
                       @rebuild="requestRebuild(field)" />
+                    <StrmScanPanel
+                      v-else-if="field.type === 'scoped-action' && field.action !== 'inbox'"
+                      :state="scanState"
+                      :api="namingApi"
+                      :busy="scopedActionBusy"
+                      :can-scan="field.action === 'scan'"
+                      @action="emit('scoped-action', $event)" />
+                    <StrmScanPanel
+                      v-else-if="field.type === 'scoped-action' && field.action === 'inbox'"
+                      task="inbox" :state="inboxState" :api="namingApi"
+                      :busy="scopedActionBusy" :can-scan="true"
+                      @action="emit('scoped-action', $event)" />
                     <v-alert v-else-if="field.type === 'info'" type="info" variant="tonal" density="compact">
                       <div class="text-body-2 font-weight-medium mb-1">
                         {{ field.label }}
@@ -148,6 +160,10 @@
                         • {{ line }}
                       </div>
                     </v-alert>
+                    <StrmNamingPanel
+                      v-else-if="field.type === 'strm-naming'"
+                      :api="namingApi"
+                      :enabled="config.strm_smart_naming_enabled === true" />
                     <div v-else-if="field.type === 'media-library-webhook'" class="media-library-webhook">
                       <v-alert
                         v-if="!(field.items || []).length"
@@ -177,6 +193,59 @@
                           </div>
                         </template>
                       </v-text-field>
+                    </div>
+                    <div v-else-if="field.type === 'prompt-dialog'" class="d-flex flex-column align-start ga-1">
+                      <v-btn
+                        color="primary"
+                        variant="tonal"
+                        prepend-icon="mdi-text-box-edit-outline"
+                        size="small"
+                        @click="openPromptDialog(field)">
+                        {{ field.buttonLabel || "查看 / 修改 Prompt" }}
+                      </v-btn>
+                      <div v-if="field.hint" class="text-caption text-medium-emphasis">
+                        {{ resolveFieldValue(field.hint, config) }}
+                      </div>
+                      <v-dialog v-model="promptDialogVisible" max-width="900" scrollable>
+                        <v-card rounded="xl">
+                          <v-card-title class="d-flex align-center ga-2 px-5 pt-4 pb-2">
+                            <v-icon icon="mdi-robot-outline" color="primary" />
+                            <span class="text-subtitle-1 font-weight-bold">AI 媒体命名 Prompt</span>
+                            <v-spacer />
+                            <v-btn icon="mdi-close" variant="text" size="small" title="关闭" @click="promptDialogVisible = false" />
+                          </v-card-title>
+                          <v-card-text class="px-5 py-3">
+                            <v-alert type="info" variant="tonal" density="compact" class="mb-3">
+                              AI 负责提取媒体身份、年份、季集线索及 BT 版本标签；MoviePilot/TMDB 必须核验身份后才允许移库。最终文件名由程序生成，Prompt 不能授权网盘操作。
+                            </v-alert>
+                            <v-textarea
+                              v-model="promptDraft"
+                              label="命名规则 Prompt"
+                              hint="修改后点击「应用」，再点击配置页底部「保存配置」才会生效。最多 6000 字符。"
+                              persistent-hint
+                              :maxlength="6000"
+                              counter
+                              rows="18"
+                              max-rows="26"
+                              auto-grow
+                              variant="outlined"
+                              class="config-textarea--mono" />
+                          </v-card-text>
+                          <v-divider />
+                          <v-card-actions class="px-5 py-3">
+                            <v-btn
+                              variant="text"
+                              color="secondary"
+                              prepend-icon="mdi-restore"
+                              @click="restorePromptDefault">
+                              恢复推荐规则
+                            </v-btn>
+                            <v-spacer />
+                            <v-btn variant="text" @click="promptDialogVisible = false">取消</v-btn>
+                            <v-btn color="primary" variant="flat" @click="applyPromptDialog">应用</v-btn>
+                          </v-card-actions>
+                        </v-card>
+                      </v-dialog>
                     </div>
                     <v-btn
                       v-else-if="field.type === 'test-source' && !isFieldEmbedded(group, field)"
@@ -360,6 +429,11 @@
                       :class="{ 'config-textarea--mono': Boolean(field.monospace) }"
                       auto-grow
                       :rows="Number(field.rows) || 2"
+                      :max-rows="field.maxRows"
+                      :counter="field.maxLength || false"
+                      :maxlength="field.maxLength"
+                      :append-inner-icon="field.restoreDefault && typeof field.default === 'string' ? 'mdi-restore' : undefined"
+                      @click:append-inner="field.restoreDefault && typeof field.default === 'string' && (config[field.key] = field.default)"
                       density="compact"
                       variant="outlined"
                       hide-details="auto" />
@@ -595,6 +669,8 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue"
 import AccountInfo from "./AccountInfo.vue"
+import StrmScanPanel from "./StrmScanPanel.vue"
+import StrmNamingPanel from "./StrmNamingPanel.vue"
 import CheckinTimeline from "./CheckinTimeline.vue"
 import RegionMediaMapField from "./RegionMediaMapField.vue"
 import MultiSelectDialogField from "./MultiSelectDialogField.vue"
@@ -605,6 +681,7 @@ const props = defineProps({
   config: { type: Object, required: true },
   options: { type: Object, default: () => ({}) },
   api: { type: [Object, Function], required: true },
+  namingApi: { type: Object, default: null },
   refreshingAccounts: { type: Array, default: () => [] },
   testingSource: { type: String, default: "" },
   testingAutoSubscribe: { type: String, default: "" },
@@ -612,6 +689,10 @@ const props = defineProps({
   testingAutoSubscribeProxy: { type: Boolean, default: false },
   hdhiveOauthAction: { type: String, default: "" },
   proxyPortStatus: { type: Object, default: () => ({}) },
+  scanState: { type: Object, required: true },
+  inboxState: { type: Object, required: true },
+  scopedActionBusy: { type: String, default: "" },
+  scopedActionResult: { type: Object, default: null },
 })
 
 function proxyPortState(field) {
@@ -665,6 +746,7 @@ function getAccountInfo(field) {
   return field.data || {}
 }
 const emit = defineEmits([
+  "scoped-action",
   "scan",
   "browse-directory",
   "test-source",
@@ -683,6 +765,29 @@ const emit = defineEmits([
   "notify",
 ])
 const hasText = (value) => Boolean(String(value || "").trim())
+
+const promptDialogVisible = ref(false)
+const promptDialogField = ref(null)
+const promptDraft = ref("")
+
+function openPromptDialog(field) {
+  promptDialogField.value = field
+  promptDraft.value = String(props.config?.[field.key] || field.default || props.options?.inboxNamingDefaultPrompt || "")
+  promptDialogVisible.value = true
+}
+
+function restorePromptDefault() {
+  const field = promptDialogField.value
+  promptDraft.value = String(field?.default || props.options?.inboxNamingDefaultPrompt || "")
+}
+
+function applyPromptDialog() {
+  const field = promptDialogField.value
+  if (!field?.key) return
+  props.config[field.key] = String(promptDraft.value || "").trim()
+  promptDialogVisible.value = false
+  emit("notify", "AI 命名规则已应用；请保存配置后生效。")
+}
 
 const resetDialogVisible = ref(false)
 const rebuildDialogVisible = ref(false)
@@ -715,7 +820,7 @@ const canResetCurrentSubtab = computed(() => {
   if (!activeSubtab.value) return false
   if (isSearchSection.value && activeSubtab.value === "common") return false
   return visibleGroups.value.some((g) =>
-    (g.fields || []).some((f) => f.key && !["account", "test-source", "hdhive-oauth"].includes(f.type)),
+    (g.fields || []).some((f) => f.key && !["account", "test-source", "hdhive-oauth", "strm-naming"].includes(f.type)),
   )
 })
 
@@ -728,7 +833,7 @@ function executeResetSubtab() {
   const fieldsToReset = []
   visibleGroups.value.forEach((group) => {
     ;(group.fields || []).forEach((field) => {
-      if (field.key && !["account", "test-source", "hdhive-oauth"].includes(field.type)) {
+      if (field.key && !["account", "test-source", "hdhive-oauth", "strm-naming"].includes(field.type)) {
         fieldsToReset.push(field)
       }
     })

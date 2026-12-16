@@ -20,7 +20,9 @@
           size="small"
           prepend-icon="mdi-cog-outline"
           title="配置"
-          @click="emit('switch')">
+          :loading="configLoading"
+          :disabled="configLoading"
+          @click="openConfig">
           配置
         </v-btn>
         <v-btn
@@ -265,11 +267,22 @@
       将为“{{ notifyingSummaryTitle || notifyingRecord?.file_name || "此记录" }}”重新发送入库通知和Webhook。
     </ConfirmDialog>
     <RewardDialog v-model="rewardVisible" />
+    <v-dialog v-model="configVisible" attach="body" max-width="62rem" :fullscreen="isMobile" class="config-dialog">
+      <component
+        :is="configComponent"
+        v-if="configVisible && configComponent"
+        :api="api"
+        :plugin-id="pluginId"
+        :initial-config="configData"
+        :show-switch="false"
+        @close="configVisible = false" />
+    </v-dialog>
   </div>
 </template>
 
 <script setup>
-import { computed, defineAsyncComponent, onMounted, onUnmounted, ref, watch } from "vue"
+import { computed, defineAsyncComponent, onMounted, onUnmounted, ref, shallowRef, watch } from "vue"
+import { useDisplay } from "vuetify"
 import RuntimeCard from "./dashboard/RuntimeCard.vue"
 import HistoryTable from "./dashboard/HistoryTable.vue"
 import StatsGrid from "./dashboard/StatsGrid.vue"
@@ -285,10 +298,17 @@ const RewardDialog = defineAsyncComponent(() => import("./dialogs/RewardDialog.v
 
 const props = defineProps({
   api: { type: [Object, Function], required: true },
+  pluginId: { type: String, default: "CloudSubscribe" },
 })
 const emit = defineEmits(["close", "switch", "action"])
 const api = props.api
-const pluginApi = createPluginApi(props.api, "CloudSubscribe")
+const pluginApi = createPluginApi(props.api, () => props.pluginId || "CloudSubscribe")
+const display = useDisplay()
+const isMobile = computed(() => display.xs.value)
+const configVisible = ref(false)
+const configLoading = ref(false)
+const configData = ref({})
+const configComponent = shallowRef(null)
 const rewardVisible = ref(false)
 const message = ref(""),
   messageType = ref("success"),
@@ -330,6 +350,31 @@ function notify(text, type = "success") {
   message.value = text
   messageType.value = type
   messageVisible.value = true
+}
+
+// The MP v3 detail popup does not always handle the legacy "switch" event.
+// Open the same config component as the sidebar, with a local modal and no host switch.
+async function openConfig() {
+  if (configLoading.value || configVisible.value) return
+  configLoading.value = true
+  try {
+    const [response, module] = await Promise.all([
+      pluginApi.platform.form(props.pluginId || "CloudSubscribe"),
+      import("./Config.vue"),
+    ])
+    const data = response?.data?.model ? response.data : response
+    if (!data?.model || typeof data.model !== "object" || Array.isArray(data.model)) {
+      throw new Error("未能读取当前插件配置")
+    }
+    if (!module.default) throw new Error("无法加载配置组件")
+    configData.value = JSON.parse(JSON.stringify(data.model))
+    configComponent.value = module.default
+    configVisible.value = true
+  } catch {
+    notify("加载插件配置失败，请刷新页面后重试。", "error")
+  } finally {
+    configLoading.value = false
+  }
 }
 
 async function manualStarted(text) {

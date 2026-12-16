@@ -6,6 +6,7 @@ import re
 import time
 from urllib.parse import urlsplit
 from pathlib import Path, PurePosixPath
+from types import SimpleNamespace
 
 from app.core.metainfo import MetaInfo
 from app.db import SessionFactory
@@ -16,11 +17,16 @@ from app.schemas.types import MediaType
 from .runtime import sync_lock
 from ..cloud import CloudDriveCapability
 from ..media import recognize_media, tmdb_id_of
-from ..api.media_view import save_names
-from ...utils.account_strm import DRIVE_NAMES, account_root, enabled, sign_path, validate_origin
-from ...utils.scoped_scan import write_new
+from ..api.media_view import save_names, episode_inventory
+from ...utils.account_strm import DRIVE_NAMES, account_root, enabled, sign_path, playback_origin
+from ...utils.smart_strm import write_managed, output_name
+from .strm_naming import Recognizer, english_title
+from .inbox_naming import InboxNamer
+from ...utils.bt_naming import NamingRejected
+from ...utils.scan_lifecycle import InboxProgress
+from ...utils.smart_strm import MediaName
 from ...utils.scoped_inbox import (InboxRejected, discover, exact_title, move_verified,
-                                  observe, offline_clear, roots, root_path, safe_name, inbox_interval)
+                                  observe, offline_clear, roots, root_path, safe_name, inbox_interval, cleanup_empty_parents)
 from ...utils.strm import StrmGenerator
 
 
@@ -32,7 +38,7 @@ def positive(value):
         return None
 
 
-def media_target(owner, handler, candidate, subscriptions):
+def media_target(owner, handler, candidate, subscriptions, namer=None):
     """Recognize through MP, never invent a media identity or episode."""
     name = candidate.item.name
     meta = MetaInfo(name)
@@ -41,8 +47,32 @@ def media_target(owner, handler, candidate, subscriptions):
     episode = positive(getattr(meta, "begin_episode", None))
     season = positive(getattr(meta, "begin_season", None))
     media_type = MediaType.TV if episode else getattr(meta, "type", None)
-    info = recognize_media(owner.chain, meta=meta, mtype=media_type,
-                           tmdb_id=explicit_id, cache=True)
+    # AI extracts the identity first; MP/TMDB is called once as the mandatory verifier.
+    info = None
+    if namer:
+        identity = namer.identify(name)
+        ai_type = MediaType.TV if identity["media_type"] in {"tv", "anime"} else MediaType.MOVIE
+        ai_season, ai_episode = identity["season"], identity["episode"]
+        if ai_type == MediaType.TV and (ai_season is None or ai_episode is None):
+            raise NamingRejected("ai_episode_unverified")
+        if ai_type == MediaType.MOVIE and (ai_season is not None or ai_episode is not None):
+            raise NamingRejected("ai_movie_has_episode")
+        ai_meta = SimpleNamespace(name=identity["title"], cn_name=identity["title"],
+            en_name=identity["original_title"], year=identity["year"],
+            begin_season=ai_season, end_season=ai_season,
+            begin_episode=ai_episode, end_episode=ai_episode)
+        info = recognize_media(owner.chain, meta=ai_meta, mtype=ai_type, cache=True)
+        if not info or not tmdb_id_of(info) or info.type != ai_type:
+            raise NamingRejected("ai_identity_tmdb_unverified")
+        canonical_titles = {str(getattr(info, key, "") or "").strip().casefold()
+                            for key in ("title", "original_title", "en_title")}
+        supplied_titles = {identity["title"].strip().casefold(),
+                           identity["original_title"].strip().casefold()}
+        if not canonical_titles.intersection(supplied_titles):
+            raise NamingRejected("ai_identity_title_mismatch")
+        if str(getattr(info, "year", "") or "") != identity["year"]:
+            raise NamingRejected("ai_identity_year_mismatch")
+        meta, episode, season, media_type = ai_meta, ai_episode, ai_season, ai_type
     if not info or not tmdb_id_of(info) or info.type not in (MediaType.TV, MediaType.MOVIE):
         return None
     if explicit_id and tmdb_id_of(info) != explicit_id:
@@ -91,7 +121,8 @@ def signed_reference(provider, reference, item, key, route, origin):
         raise InboxRejected("Unsupported playback identifier")
     values = reference.reference_values(item)
     return origin + sign_path(key, route, provider.key, provider.playback_binding,
-                              str(values.get(reference.proxy_identifier) or ""))
+                              str(values.get(reference.proxy_identifier) or ""),
+                              iso=PurePosixPath(item.name).suffix.lower() == ".iso")
 
 
 def request_emby_refresh(host, token):
@@ -160,33 +191,37 @@ def run_inbox(owner):
     if not sync_lock.acquire(blocking=False):
         return {"status": "busy"}
     scan_locked = False
+    progress = None
     counts = {}
     created = 0
     refresh_needed = False
     completed_targets = set()
+    recognizer = Recognizer(owner.chain) if config.get("strm_smart_naming_enabled") is True else None
     try:
+        namer = InboxNamer(config.get("auto_inbox_ai_prompt"))
         scan_locked = owner._scoped_scan_lock.acquire(blocking=False)
         if not scan_locked:
             return {"status": "busy"}
+        progress = InboxProgress(owner, counts)
         manager = owner._drive_manager
         handler = owner._sync_handler
         stop = owner._stop_event
         listener = owner._strm_proxy_server
         if not manager or not handler or stop is None or stop.is_set() or not listener or not listener.running:
-            return {"status": "unavailable"}
+            return progress.finish({"status": "unavailable", "drives": counts})
         # Do not compete with the native postprocessor or any active cross-disk transfer.
         if handler.get_pending_finalize_tasks() or (owner._cross_transfer_manager and
                                                    owner._cross_transfer_manager.list(active_only=True)):
-            return {"status": "native_tasks_pending"}
+            return progress.finish({"status": "native_tasks_pending", "drives": counts})
         registry = manager.registry
         key = owner._scoped_strm_key
         local = Path(config.get("local_resource_path") or "")
         if not local.is_absolute() or ".." in local.parts or not local.is_dir() or local.is_symlink():
-            return {"status": "local_root_unavailable"}
+            return progress.finish({"status": "local_root_unavailable", "drives": counts})
         if not config.get("strm_proxy_enabled"):
-            return {"status": "listener_unavailable"}
+            return progress.finish({"status": "listener_unavailable", "drives": counts})
         port = int(config.get("strm_proxy_port") or 0)
-        origin = validate_origin(StrmGenerator.with_port(config.get("strm_base_url"), port), port)
+        origin = playback_origin(config.get("strm_base_url"), port)
         route = StrmGenerator.proxy_route_segment(config.get("strm_proxy_route", ""))
         extensions = config.get("video_extensions") or [".mkv", ".mp4", ".avi", ".iso"]
         if isinstance(extensions, str):
@@ -202,7 +237,9 @@ def run_inbox(owner):
         now = time.monotonic()
         for drive, prefix in (("115", "p115"), ("quark", "quark")):
             stats = counts[drive] = {"discovered": 0, "stable": 0, "moved": 0,
-                                     "strm_created": 0, "review": 0, "unrecognized": 0}
+                                     "strm_created": 0, "strm_updated": 0, "review": 0,
+                                     "unrecognized": 0, "ai_named": 0, "ai_deferred": 0, "waiting_stable": 0,
+                                     "empty_dirs_removed": 0, "status": "running"}
             try:
                 provider = registry.get(drive)
             except KeyError:
@@ -234,6 +271,7 @@ def run_inbox(owner):
                             continue
                     candidates = discover(reader, inbox, extensions, current=current)
                 stats["discovered"] = len(candidates)
+                progress.message(f"{drive}：发现 {len(candidates)} 个媒体")
                 scope = (provider.playback_binding, str(inbox), str(media))
                 old = observations.get(drive)
                 interval = inbox_interval(config.get("auto_inbox_interval_minutes"))
@@ -241,27 +279,64 @@ def run_inbox(owner):
                                           max_gap_seconds=max(1800, interval * 120 + 60))
                 observations[drive] = (scope, observed)
                 stats["stable"] = len(ready)
+                ready_keys = {c.fingerprint for c in ready[:20]}
+                stats["waiting_stable"] = max(0, len(candidates) - len(ready_keys))
+                def source_parts(candidate):
+                    return (DRIVE_NAMES[drive], "转存目录", *candidate.parent.relative_to(inbox).parts,
+                            candidate.item.name)
+                for candidate in candidates:
+                    progress.file("found", source_parts(candidate))
+                    if candidate.fingerprint not in ready_keys:
+                        progress.file("waiting_stable", source_parts(candidate), reason="waiting_stable_or_cooldown")
                 # Cap work per provider per run; defer the remaining stable files to the next pass.
                 for candidate in ready[:20]:
+                    source = source_parts(candidate)
                     fp = candidate.fingerprint
                     first, last, _ = observed[fp]
                     observed[fp] = (first, last, now)
                     try:
                         if not current():
                             break
-                        identified = media_target(owner, handler, candidate, subscriptions)
+                        identified = media_target(owner, handler, candidate, subscriptions, namer)
                         if not identified:
                             stats["unrecognized"] += 1
+                            progress.file("deferred", source, reason="mp_identity_unmatched")
                             continue
                         info, target, matched, season, episode = identified
+                        from ...utils.cloud_routing import settings as cloud_route_settings
+                        drive_routing = cloud_route_settings(config.get, drive)
+                        route_kwargs = {}
+                        if drive_routing is not None or isinstance(getattr(handler, "_cloud_routing", None), dict):
+                            # The inbox scans both accounts, not necessarily the active subscription drive.
+                            route_kwargs["routing_override"] = (drive_routing, reader, str(media))
                         target_dir, target_name = handler._platform_target(
-                            str(media), target, info, candidate.item.name, season, episode)
+                            str(media), target, info, candidate.item.name, season, episode, **route_kwargs)
                         target_dir = root_path(target_dir)
+                        selected_recognizer = recognizer
+                        if namer is not None:
+                            progress.file("recognizing", source)
+                            try:
+                                team = str(getattr(MetaInfo(candidate.item.name), "resource_team", "") or "")
+                                target_name, decision = namer.name(candidate.item.name, info, season, episode, team)
+                            except NamingRejected as error:
+                                stats["ai_deferred"] += 1
+                                stats["review"] += 1
+                                progress.file("deferred", source, reason=str(error))
+                                continue
+                            stats["ai_named"] += int(decision == "ai_named")
+                            genre = getattr(info, "genre_ids", None) or ()
+                            known = MediaName(str(info.title), english_title(info), str(info.year),
+                                              "tv" if episode else "movie", season, (episode,) if episode else (),
+                                              any(str(x) == "16" for x in genre), (), team, str(tmdb_id_of(info)))
+                            selected_recognizer = lambda _relative, _name, value=known: value
+                            progress.file("ai_named" if decision == "ai_named" else "normalized",
+                                          source, (DRIVE_NAMES[drive], *target_dir.relative_to(media).parts, target_name),
+                                          reason=decision)
                         if not target_dir.is_relative_to(media) or not safe_name(target_name):
                             raise InboxRejected("Invalid platform target")
                         account = account_root(local, drive, provider.playback_binding)
                         relative = target_dir.relative_to(media).parts
-                        strm_path = account.joinpath(*relative, PurePosixPath(target_name).stem + ".strm")
+                        strm_path = account.joinpath(*relative, output_name(target_name))
                         if strm_path.exists() or strm_path.is_symlink():
                             raise InboxRejected("STRM destination exists")
                         # Validate the source reference before any remote mutation.
@@ -274,28 +349,56 @@ def run_inbox(owner):
                                                  target_dir, target_name, current)
                             stats["moved"] += 1
                             value = signed_reference(provider, reference, moved, key, route, origin)
-                            output_name = PurePosixPath(moved.name).stem + ".strm"
-                            outcome = write_new(local, (*account.relative_to(local).parts, *relative),
-                                                output_name, value)
-                        if outcome not in {"created", "unchanged"}:
+                            name_observations = {}
+                            inventory_rows = []
+                            strm_path, outcome = write_managed(local, provider, key, route,
+                                relative, moved, value, current=current, recognize=selected_recognizer,
+                                cloud_root=str(media), record_metadata=name_observations.__setitem__,
+                                record_inventory=inventory_rows.append, preserve_source_name=namer is not None)
+                        progress.file("moved", source, (DRIVE_NAMES[drive], *relative, moved.name))
+                        try:
+                            removed_dirs = cleanup_empty_parents(
+                                reader, mutation, candidate.parent, inbox, current
+                            )
+                            stats["empty_dirs_removed"] += len(removed_dirs)
+                            for removed_dir in removed_dirs:
+                                relative_removed = PurePosixPath(removed_dir).relative_to(inbox).parts
+                                progress.file("directory_removed",
+                                              (DRIVE_NAMES[drive], "转存目录", *relative_removed))
+                        except Exception as cleanup_error:
+                            logger.warning(
+                                f"Empty inbox directory cleanup deferred: {drive} ({type(cleanup_error).__name__})"
+                            )
+                        if not strm_path or outcome not in {"created", "updated", "unchanged"}:
                             raise InboxRejected("STRM conflict after confirmed move")
-                        if outcome == "created":
-                            stats["strm_created"] += 1
+                        progress.file(outcome, tuple(strm_path.relative_to(local).parts))
+                        if outcome in {"created", "updated"}:
+                            stats["strm_created"] += int(outcome == "created")
+                            stats["strm_updated"] += int(outcome == "updated")
                             created += 1
                             if config.get("media_server_refresh_enabled"):
                                 try:
                                     accepted = handler._media_server_notifier.notify(
-                                        path=account.joinpath(*relative, output_name), mediainfo=info,
+                                        path=strm_path, mediainfo=info,
                                         file_name=moved.name)
                                     refresh_needed = refresh_needed or not accepted
                                 except Exception:
                                     refresh_needed = True
                         try:
-                            save_names(owner.get_data_path(), {value: (moved.name, moved.size)})
+                            save_names(owner.get_data_path(), name_observations)
+                            episode_inventory(owner.get_data_path(), local, provider, key, route,
+                                              str(media), create=True).save(inventory_rows)
                         except Exception:
-                            pass  # The normal reconciliation also rebuilds the filename index.
+                            stats["review"] += 1
+                            progress.file("deferred", source, reason="index_update_failed")
+                            try:
+                                episode_inventory(owner.get_data_path(), local, provider, key, route,
+                                                  str(media), create=True).invalidate()
+                            except Exception:
+                                pass  # Normal reconciliation rebuilds both indexes.
                         if moved.name != target_name:
                             stats["review"] += 1
+                            progress.file("deferred", source, reason="rename_not_confirmed")
                         if matched and moved.name == target_name and current():
                             start = positive(getattr(matched, "start_episode", None)) or 1
                             total = positive(getattr(matched, "total_episode", None))
@@ -306,21 +409,29 @@ def run_inbox(owner):
                                 completed_targets.add(completion)
                     except Exception as error:
                         stats["review"] += 1
+                        progress.file("deferred", source, reason=type(error).__name__)
                         logger.warning(f"Inbox item deferred: {drive} ({type(error).__name__})")
-                stats["status"] = "complete"
+                stats["status"] = "review" if stats["review"] or stats["unrecognized"] else "complete"
+                progress.message(f"{drive}：整理结束，待处理 {stats['waiting_stable']}，移库 {stats['moved']}，清理空目录 {stats['empty_dirs_removed']}，待检查 {stats['review'] + stats['unrecognized']}")
             except Exception as error:
                 observations.pop(drive, None)
                 stats["status"] = "review"
+                progress.message(f"{drive}：目录整理待检查 ({type(error).__name__})")
                 logger.warning(f"Inbox scan deferred: {drive} ({type(error).__name__})")
+        refresh = refresh_scanned_emby(owner, refresh_needed)
+        if refresh == "unchanged" and created and config.get("media_server_refresh_enabled"):
+            refresh = "targeted_notification_queued"
+        progress.message("Emby 通知：" + refresh)
+        logger.info(f"Inbox scan summary: {counts}; refresh={refresh}")
+        status = "partial" if any(v.get("status") == "review" for v in counts.values()) else "complete"
+        return progress.finish({"status": status, "drives": counts, "emby_refresh": refresh})
     except Exception as error:
         logger.warning(f"Inbox scan failed: {type(error).__name__}")
-        return {"status": "failed", "drives": counts}
+        result = {"status": "failed", "drives": counts, "error_type": type(error).__name__}
+        return progress.finish(result) if progress else result
     finally:
+        if progress:
+            progress.archive.close()
         if scan_locked:
             owner._scoped_scan_lock.release()
         sync_lock.release()
-    refresh = refresh_scanned_emby(owner, refresh_needed)
-    if refresh == "unchanged" and created and config.get("media_server_refresh_enabled"):
-        refresh = "targeted_notification_queued"
-    logger.info(f"Inbox scan summary: {counts}; refresh={refresh}")
-    return {"status": "complete", "drives": counts, "emby_refresh": refresh}

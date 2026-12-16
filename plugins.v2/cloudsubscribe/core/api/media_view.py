@@ -102,12 +102,22 @@ def save_names(directory, names):
         db.execute("CREATE TABLE IF NOT EXISTS names (ref TEXT PRIMARY KEY, name TEXT NOT NULL, size_bytes INTEGER)")
         if "size_bytes" not in {row[1] for row in db.execute("PRAGMA table_info(names)")}:
             db.execute("ALTER TABLE names ADD COLUMN size_bytes INTEGER")
+        if "cloud_path" not in {row[1] for row in db.execute("PRAGMA table_info(names)")}:
+            db.execute("ALTER TABLE names ADD COLUMN cloud_path TEXT")
         rows = []
         for value, observation in names.items():
-            name, size = _observation(observation)
+            cloud_path = None
+            if isinstance(observation, tuple) and len(observation) == 3:
+                name, size = _observation(observation[:2])
+                candidate = observation[2]
+                if (isinstance(candidate, str) and candidate.startswith("/") and len(candidate) <= 8192
+                        and all(safe_name(part) for part in candidate.split("/")[1:])):
+                    cloud_path = candidate
+            else:
+                name, size = _observation(observation)
             if isinstance(value, str) and safe_name(name):
-                rows.append((_digest(value), name, size))
-        db.executemany("INSERT INTO names(ref,name,size_bytes) VALUES (?,?,?) ON CONFLICT(ref) DO UPDATE SET name=excluded.name,size_bytes=excluded.size_bytes", rows)
+                rows.append((_digest(value), name, size, cloud_path))
+        db.executemany("INSERT INTO names(ref,name,size_bytes,cloud_path) VALUES (?,?,?,?) ON CONFLICT(ref) DO UPDATE SET name=excluded.name,size_bytes=COALESCE(excluded.size_bytes,names.size_bytes),cloud_path=COALESCE(excluded.cloud_path,names.cloud_path)", rows)
 
 
 @contextmanager
@@ -130,6 +140,18 @@ def name_lookup(directory, *, include_size=False):
                 try:
                     query = "SELECT name,size_bytes FROM names WHERE ref=?" if has_size else "SELECT name,NULL FROM names WHERE ref=?"
                     row = db.execute(query, (_digest(value),)).fetchone()
+                    # Old media names/sizes are indexed by the original
+                    # reference. Reuse them for a validated ISO alias.
+                    if (not row or media_size(row[1]) is None) and value.endswith(".iso"):
+                        p = urlsplit(value)
+                        try:
+                            parse_path(p.path.split("/")[1], p.path)
+                        except (ValueError, IndexError):
+                            pass
+                        else:
+                            previous = db.execute(query, (_digest(value[:-4]),)).fetchone()
+                            if previous:
+                                row = (row[0], previous[1]) if row else previous
                     if row and safe_name(row[0]):
                         name = (row[0], media_size(row[1])) if include_size else row[0]
                 except sqlite3.Error:
@@ -144,7 +166,7 @@ def name_lookup(directory, *, include_size=False):
             db.close()
 
 
-def rewrite_metadata(payload, *, origin, route, read_local, lookup):
+def rewrite_metadata(payload, *, origin, route, read_local, lookup, preserve_direct_play=False):
     """Rewrite only the presentation of scoped STRMs; keep real probe results.
 
     The Path is a display path, not a client-accessible file. Managed sources
@@ -174,7 +196,8 @@ def rewrite_metadata(payload, *, origin, route, read_local, lookup):
                          if isinstance(p, str) and local(p) == value and safe_name(Path(p).name)), None)
         if not safe_name(name):
             name = next((n for n in (source.get("Name"), parent.get("Name")) if safe_name(n)), "STRM")
-        return f"/strm/{DRIVE_NAMES[drive]}/{name}", f"{LABELS[drive]} | {name}"
+        label = f"{DRIVE_NAMES[drive]} - {name}"
+        return label, label
 
     def visit(node, parent=None):
         nonlocal changed
@@ -202,7 +225,7 @@ def rewrite_metadata(payload, *, origin, route, read_local, lookup):
                     source["Size"] = size
                     if len(sources) == 1 and node.get("Type") in {"Movie", "Episode", "Video"}:
                         node["Size"] = size
-                if "SupportsDirectPlay" in source:
+                if not preserve_direct_play and "SupportsDirectPlay" in source:
                     source["SupportsDirectPlay"] = False
                 # Never hand the private upstream HTTP headers to a client.
                 source.pop("RequiredHttpHeaders", None)
@@ -232,3 +255,15 @@ def rewrite_metadata(payload, *, origin, route, read_local, lookup):
 
     visit(payload)
     return changed
+
+
+def episode_inventory(directory, root, provider, key, route, cloud_root, *, create=False, extensions=None):
+    """Use the same private SQLite file as the original-name/size mapping."""
+    from ...utils.episode_inventory import EpisodeInventory
+    path = _index_path(directory, create=create)
+    if path is None:
+        raise OSError("Private episode index unavailable")
+    if extensions is None:
+        from ...utils.file_parser import MediaFileParser
+        extensions = MediaFileParser.VIDEO_EXTENSIONS
+    return EpisodeInventory(path, root, provider, key, route, cloud_root, extensions)

@@ -76,7 +76,7 @@ from ...core.media import (
 from ...drive.scanner import get_driver_definitions
 from ...utils import StrmGenerator, StrmTemplateError
 from ...utils.account_strm import (enabled as scoped_enabled, account_root, sign_path,
-                                   validate_origin, ScopeError)
+                                   playback_origin, ScopeError)
 from ...utils.cache import create_platform_ttl_cache
 from ...utils.share_expiry import (
     is_expired_share_error,
@@ -395,6 +395,8 @@ class SyncHandler:
                 or "/"
         )
         self._CLOUD_MEDIA_ROOT = self._normalize_cloud_path(raw_media_root)
+        from ...utils.cloud_routing import settings as cloud_route_settings
+        self._cloud_routing = cloud_route_settings(_get_val, drive_key)
 
         if self._cloud_drive:
             self._cloud_transfer_paths.setdefault(
@@ -405,6 +407,8 @@ class SyncHandler:
             )
 
         self._strm_generate_enabled = bool(_get_val("strm_generate_enabled", True))
+        self._strm_smart_naming_enabled = _get_val("strm_smart_naming_enabled", False) is True
+        self._scoped_generated_paths = {}
         self._nfo_scrape_enabled = bool(_get_val("nfo_scrape_enabled", False))
         self._image_scrape_enabled = bool(_get_val("image_scrape_enabled", False))
         self._platform_transfer_history_enabled = bool(
@@ -1233,8 +1237,7 @@ class SyncHandler:
                 raise StrmTemplateError("签名 STRM 需要启用私有播放监听")
             self._scoped_route = StrmGenerator.proxy_route_segment(get_val("strm_proxy_route", ""))
             try:
-                base = StrmGenerator.with_port(get_val("strm_base_url", StrmGenerator.DEFAULT_BASE_URL), port)
-                return validate_origin(base, port), "{base_url}/{scoped_path}"
+                return playback_origin(get_val("strm_base_url", StrmGenerator.DEFAULT_BASE_URL), port), "{base_url}/{scoped_path}"
             except (ScopeError, ValueError) as error:
                 raise StrmTemplateError("签名 STRM 的基址或端口无效") from error
         base_url = StrmGenerator.resolve_base_url(
@@ -1289,11 +1292,14 @@ class SyncHandler:
                 identifier = self._playback_reference.proxy_identifier
                 template_values = {"scoped_path": sign_path(
                     self._scoped_strm_key, self._scoped_route, self._cloud_drive.key,
-                    self._cloud_drive.playback_binding, str(template_values.get(identifier) or "")
+                    self._cloud_drive.playback_binding, str(template_values.get(identifier) or ""),
+                    iso=Path(target_file.name).suffix.lower() == ".iso"
                 ).lstrip("/")}
                 # The per-drive folder is shared by successive account bindings.
                 # Use the scanner's create-if-absent writer for transfers too.
-                from ...utils.scoped_scan import write_new
+                from ...utils.smart_strm import write_managed
+                from ...core.services.strm_naming import Recognizer
+                from ...core.api.media_view import save_names
                 root = Path(self._local_resource_path).parent
                 strm_path = self._strm_generator.local_path(
                     local_root=self._local_resource_path,
@@ -1306,11 +1312,37 @@ class SyncHandler:
                     file_path=self._strm_generator._cloud_file_path(cloud_dir, file_name),
                     template_values=template_values,
                 )
-                outcome = write_new(root, strm_path.parent.relative_to(root).parts,
-                                    strm_path.name, content)
-                if outcome == "conflicts":
+                observations = {}
+                inventory_rows = []
+                def current():
+                    try:
+                        return registry.get(self._cloud_drive.key) is self._cloud_drive
+                    except KeyError:
+                        return False
+                strm_path, outcome = write_managed(
+                    root, self._cloud_drive, self._scoped_strm_key, self._scoped_route,
+                    strm_path.parent.relative_to(Path(self._local_resource_path)).parts,
+                    target_file, content, current=current,
+                    recognize=Recognizer(self._chain) if self._strm_smart_naming_enabled else None,
+                    cloud_root=self._CLOUD_MEDIA_ROOT, record_metadata=observations.__setitem__,
+                    record_inventory=inventory_rows.append,
+                )
+                if not strm_path or outcome == "conflicts":
                     logger.warning("STRM 已存在且播放绑定不同，保留原文件")
                     return None
+                if len(self._scoped_generated_paths) >= 4096:
+                    self._scoped_generated_paths.clear()
+                self._scoped_generated_paths[(str(cloud_dir).rstrip("/"), file_name)] = strm_path
+                try:
+                    if self._plugin is not None:
+                        save_names(self._plugin.get_data_path(), observations)
+                        self._episode_inventory(create=True).save(inventory_rows)
+                except Exception as error:
+                    try:
+                        self._episode_inventory(create=True).invalidate()
+                    except Exception:
+                        pass
+                    logger.warning(f"STRM index update failed: {type(error).__name__}")
             else:
                 strm_path, content = self._strm_generator.write(
                     local_root=self._local_resource_path,
@@ -1326,6 +1358,17 @@ class SyncHandler:
             logger.error(f"生成 STRM 失败：{type(error).__name__}")
             return None
 
+    def _metadata_media_path(self, cloud_dir, file_name):
+        from ...utils.smart_strm import media_path
+        mapped = getattr(self, "_scoped_generated_paths", {}).get((str(cloud_dir).rstrip("/"), file_name))
+        if not mapped or not mapped.is_file():
+            mapped = self._path_mapper.local_path(
+                local_root=self._local_resource_path,
+                cloud_root=self._CLOUD_MEDIA_ROOT,
+                cloud_dir=cloud_dir, file_name=file_name,
+            )
+        return media_path(mapped, file_name)
+
     def _scrape_metadata(
             self,
             cloud_dir: str,
@@ -1339,13 +1382,7 @@ class SyncHandler:
         if not self._metadata_scraper or not self._local_resource_path:
             return None
         try:
-            mapped_path = self._path_mapper.local_path(
-                local_root=self._local_resource_path,
-                cloud_root=self._CLOUD_MEDIA_ROOT,
-                cloud_dir=cloud_dir,
-                file_name=file_name,
-            )
-            media_path = mapped_path.with_suffix(Path(file_name).suffix)
+            media_path = self._metadata_media_path(cloud_dir, file_name)
             scrape_items = self._metadata_scraper.filter_missing_items([{
                 "media_path": media_path,
                 "season": season,
@@ -1387,19 +1424,14 @@ class SyncHandler:
         scrape_items = []
         try:
             for item in items:
-                mapped_path = self._path_mapper.local_path(
-                    local_root=self._local_resource_path,
-                    cloud_root=self._CLOUD_MEDIA_ROOT,
-                    cloud_dir=item["cloud_dir"],
-                    file_name=item["file_name"],
-                )
+                mapped_media_path = self._metadata_media_path(item["cloud_dir"], item["file_name"])
                 episode = next(iter(
                     item.get("notification_episodes")
                     or item.get("success_episodes")
                     or []
                 ), None)
                 scrape_items.append({
-                    "media_path": mapped_path.with_suffix(Path(item["file_name"]).suffix),
+                    "media_path": mapped_media_path,
                     "season": season,
                     "episode": episode,
                 })
@@ -1995,16 +2027,17 @@ class SyncHandler:
             f"离线任务已提交：{pending[pending_key].get('staging_name') or pending[pending_key]['file_name']}"
         )
 
-    def _rollback_offline_submission(self, context: Dict[str, Any]) -> None:
+    def _rollback_offline_submission(self, context: Dict[str, Any], blacklist: bool = True) -> None:
         pending_key = str(context.get("pending_key") or "")
         with self._offline_pending_lock:
             pending = self._get_data(self._OFFLINE_PENDING_KEY) or {}
             if pending_key in pending and pending[pending_key].get("status") == "submitting":
                 pending.pop(pending_key, None)
                 self._save_offline_pending(pending)
-        self._add_offline_blacklist(
-            str(context.get("share_url") or ""), "提交离线下载失败"
-        )
+        if blacklist:
+            self._add_offline_blacklist(
+                str(context.get("share_url") or ""), "提交离线下载失败"
+            )
 
     def _submit_offline_packages(
             self, contexts: List[Dict[str, Any]]
@@ -2019,6 +2052,20 @@ class SyncHandler:
             if index > 0:
                 time.sleep(1.5)
             try:
+                # A queued ordinary TV package may have become unnecessary while
+                # another download or a manual cloud upload was completing.
+                targets = {int(ep) for ep in (item.get("target_episodes") or [])}
+                sub = item.get("subscribe")
+                if not item.get("upgrade") and item.get("season") is not None and targets and sub is not None:
+                    checked, present, _ = self._scan_cloud_resource_episodes(
+                        subscribe=sub, mediainfo=item["mediainfo"], season=int(item["season"]),
+                        start_episode=min(targets), total_episode=max(targets))
+                    if not checked or targets & present:
+                        item["deferred_recheck"] = True
+                        item["verified_episodes"] = sorted(targets & present) if checked else []
+                        self._rollback_offline_submission(item, blacklist=False)
+                        logger.info("离线提交前核对：已补录或网盘未核实，取消本次提交占位")
+                        continue
                 res = self._offline_download.add_offline_download(
                     item["share_url"],
                     item["staging_dir"],
@@ -3086,20 +3133,22 @@ class SyncHandler:
                 if not mediainfo:
                     continue
 
-                found_episodes = self._scan_local_resource_episodes(
-                    subscribe=subscribe,
-                    mediainfo=mediainfo,
-                    season=season,
-                    start_episode=start_ep,
-                    total_episode=total_ep,
-                )
+                if self._stop_requested() or self._is_cloud_upgrade_subscribe(subscribe):
+                    continue
+                checked, found_episodes, _ = self._scan_cloud_resource_episodes(
+                    subscribe=subscribe, mediainfo=mediainfo, season=season,
+                    start_episode=start_ep, total_episode=total_ep)
+                if not checked:
+                    continue
+                # This guardian is read-only with respect to the cloud. Do not
+                # downgrade progress during an outstanding transfer.
+                expected = set(range(start_ep, total_ep + 1))
                 if not found_episodes:
                     continue
-
                 remaining_lack = self._subscribe_handler.check_and_finish_subscribe(
                     subscribe=subscribe,
                     mediainfo=mediainfo,
-                    success_episodes=sorted(found_episodes),
+                    success_episodes=sorted(found_episodes & expected),
                 )
                 if remaining_lack == 0:
                     completed_count += 1

@@ -63,7 +63,7 @@ export function createTransferSection(options) {
           },
           {
             key: "auto_inbox_enabled",
-            label: "自动整理网盘转存目录",
+            label: "自动整理暂存目录",
             type: "switch",
             hint: "自动发现手动转存或下载的媒体，包括未订阅的新电影、新剧；复用现有分类与命名规则，同盘移库。",
             default: false,
@@ -71,8 +71,19 @@ export function createTransferSection(options) {
             show: enabled("organize_after_transfer"),
           },
           {
+            key: "auto_inbox_ai_prompt",
+            label: "AI 命名规则",
+            type: "prompt-dialog",
+            buttonLabel: "查看 / 修改 AI Prompt",
+            restoreDefault: true,
+            default: options.inboxNamingDefaultPrompt,
+            cols: 12,
+            hint: "AI 先提取媒体身份与季集线索，再由 MoviePilot/TMDB 核验；随后整理 BT 版本标签和制作备注。无法核验或 AI 失败时保留原文件。",
+            show: (config) => config.organize_after_transfer && config.auto_inbox_enabled,
+          },
+          {
             key: "auto_inbox_interval_minutes",
-            label: "自动整理扫描间隔",
+            label: "整理扫描间隔",
             type: "select",
             items: [5, 10, 15, 30, 60].map(value => ({ title: value + " 分钟", value })),
             default: 5,
@@ -81,14 +92,23 @@ export function createTransferSection(options) {
             show: (config) => config.organize_after_transfer && config.auto_inbox_enabled,
           },
           {
+            key: "scoped_inbox_run_action",
+            label: "立即整理暂存目录",
+            type: "scoped-action",
+            action: "inbox",
+            hint: "先保存设置。按已保存的中转路径执行一次整理，仍须满足两次稳定性确认。",
+            cols: 12,
+            show: (config) => options.scopedStrmEnabled && config.organize_after_transfer && config.auto_inbox_enabled,
+          },
+          {
             key: "auto_inbox_help",
             type: "info",
             label: "自动整理使用说明",
             lines: [
               "在各网盘配置中设置「网盘转存路径」（例如 /下载暂存）和「媒体库目录」（例如 /媒体库），两者不得相同或互相包含。",
-              "将手动下载、转存的电影和剧集放进网盘转存路径。按现有电影、电视剧、动漫等分类规则识别、重命名和同盘移动；识别不明、未下载完成或冲突文件保留。",
+              "将手动下载或转存的媒体放进网盘暂存路径；AI 自动整理电影、电视剧和动漫，复用现有分类及命名规则，同盘移动并同步 STRM。",
               "开启媒体服务器刷新后，生成 STRM 会自动通知已配置的 Emby；现有媒体库可用「分盘 STRM 扫描」补齐文件名和真实文件大小。",
-              "可在 MP 系统服务中立即运行「网盘转存目录自动整理」。/tmp 是本地跨盘中继缓存，不是待整理的网盘目录。",
+              "首次扫描只建立稳定性记录；文件至少间隔 5 分钟连续两次保持不变后才会整理。/tmp 仅是本地跨盘缓存，不是网盘暂存目录。",
             ],
             cols: 12,
             show: enabled("organize_after_transfer"),
@@ -314,6 +334,90 @@ export function createTransferSection(options) {
             type: "switch",
             cols: 6,
             show: enabled("strm_generate_enabled"),
+          },
+          {
+            key: "strm_filemanager_sync_enabled",
+            label: "MP 文件管理改名、删除同步 STRM",
+            type: "switch",
+            cols: 12,
+            default: false,
+            show: () => options.scopedStrmEnabled,
+            disabled: (config) =>
+              !config.strm_filemanager_sync_enabled &&
+              (!options.filemanagerSyncSupported || !config.strm_generate_enabled || !config.strm_proxy_enabled),
+            hint: (config) => {
+              if (!options.filemanagerSyncSupported) return "请先更新支持文件管理联动的 MP 主程序。"
+              if (!config.strm_generate_enabled || !config.strm_proxy_enabled) return "需先启用 STRM 生成和播放代理。"
+              return "默认关闭。保存后仅处理 MP 文件管理中同账号 115 媒体目录内的改名和删除。改名会移动 STRM 及匹配的本地附属文件。删除会移除已核实的本地 STRM，保留字幕和图片。目录外不联动。" +
+                (config.media_server_refresh_enabled && config.media_servers?.length
+                  ? "按媒体服务器设置通知 Emby。"
+                  : "如需通知 Emby，请启用媒体服务器刷新并选择 Emby。")
+            },
+          },
+          {
+            key: "strm_smart_naming_enabled",
+            type: "switch",
+            label: "STRM 智能命名",
+            hint: "只规范本地媒体路径：中文名 英文名 (年份)，BT/PT 点分文件名，ISO 保留 .iso.strm。不修改网盘文件。",
+            cols: 6,
+            default: false,
+            show: (config) => options.strm_smart_naming_supported && config.strm_generate_enabled,
+          },
+          {
+            key: "strm_naming_panel",
+            type: "strm-naming",
+            label: "存量 STRM 整理",
+            cols: 12,
+            show: (config) => options.strm_smart_naming_supported && config.strm_generate_enabled,
+          },
+          {
+            key: "scoped_strm_scan_enabled",
+            label: "定时扫描 STRM",
+            type: "switch",
+            hint: "周期扫描已配置的各网盘媒体目录，增量生成 STRM。",
+            cols: 6,
+            show: (config) => options.scopedStrmEnabled && config.strm_generate_enabled,
+          },
+          {
+            key: "scoped_strm_scan_on_start",
+            label: "启动时扫描 STRM",
+            type: "switch",
+            hint: "每次插件启动最多执行一次，保存设置不再重复触发。",
+            cols: 6,
+            show: (config) => options.scopedStrmEnabled && config.strm_generate_enabled,
+          },
+          {
+            key: "scoped_strm_scan_cron",
+            label: "STRM 扫描计划",
+            type: "cron",
+            hint: "按填写的 Cron 执行；例如 0 5 * * * 表示每天 05:00。",
+            cols: 12,
+            show: (config) => options.scopedStrmEnabled && config.strm_generate_enabled && config.scoped_strm_scan_enabled,
+          },
+          {
+            key: "scoped_strm_cleanup_enabled",
+            label: "自动清理失效 STRM",
+            type: "switch",
+            hint: "每盘只遍历一次，删除失效的本地 STRM（每盘每次最多 500 个），并清理失效空目录。存量整理仅清理本次迁移腾空的目录。保留一级分类、非空目录和网盘原件。",
+            cols: 12,
+            show: (config) => options.scopedStrmEnabled && config.strm_generate_enabled,
+          },
+          {
+            key: "scoped_strm_run_action",
+            label: "立即扫描 STRM",
+            type: "scoped-action",
+            action: "scan",
+            hint: "先保存设置。扫描全部已连接的网盘，按已保存的清理开关处理失效 STRM。",
+            cols: 12,
+            show: (config) => options.scopedStrmEnabled && config.strm_generate_enabled,
+          },
+          {
+            key: "scoped_strm_status_action",
+            label: "查看扫描日志",
+            type: "scoped-action",
+            action: "scan_status",
+            cols: 12,
+            show: (config) => options.scopedStrmEnabled && !config.strm_generate_enabled,
           },
           {
             key: "nfo_scrape_enabled",
