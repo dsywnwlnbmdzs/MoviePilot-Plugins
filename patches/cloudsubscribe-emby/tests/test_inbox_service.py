@@ -1,3 +1,5 @@
+import json
+import re
 from contextlib import nullcontext
 from dataclasses import dataclass
 from enum import Enum
@@ -26,6 +28,12 @@ def module(monkeypatch, name, **kwargs):
     obj=ModuleType(name); obj.__path__=[]; obj.__dict__.update(kwargs)
     monkeypatch.setitem(sys.modules,name,obj)
     return obj
+
+
+def tv_result(row):
+    episode = int(re.search(r"E(\d+)", row["filename"])[1])
+    return dict(id=row["id"], title="Show", original_title="Show", year="2024",
+                media_type="tv", season=1, episode=episode, tags=list(row["tags"]), notes=list(row["notes"]))
 
 
 @pytest.fixture
@@ -70,9 +78,8 @@ def fixture(monkeypatch,tmp_path):
            output_name=smart.output_name, MediaName=smart.MediaName)
     spec=importlib.util.spec_from_file_location('fixture.core.services.inbox',Path(__file__).resolve().parents[3] / 'plugins.v2/cloudsubscribe/core/services/inbox.py')
     service=importlib.util.module_from_spec(spec);spec.loader.exec_module(service)
-    monkeypatch.setattr(service.InboxNamer, "_request_identity", staticmethod(
-        lambda source, prompt: dict(title="Show", original_title="Show", year="2024",
-                                    media_type="tv", season=1, episode=1)))
+    monkeypatch.setattr(service.InboxNamer, "_request", staticmethod(
+        lambda rows, system: json.dumps([tv_result(row) for row in rows])))
     readers={d:Reader() for d in ('115','quark')}
     mutations={d:Mutation(r) for d,r in readers.items()}
     providers={}
@@ -137,7 +144,7 @@ def test_ai_failure_keeps_both_sources_even_with_legacy_toggle(fixture,monkeypat
     service,owner,readers,mutations,notices,updates,now=fixture
     owner._applied_config.update(auto_inbox_ai_naming=False, auto_inbox_ai_prompt='自定义规则')
     calls=[]
-    def unavailable(source,tags,notes,prompt):
+    def unavailable(rows,prompt):
         calls.append(prompt)
         raise TimeoutError
     monkeypatch.setattr(service.InboxNamer, '_request', staticmethod(unavailable))
@@ -146,7 +153,7 @@ def test_ai_failure_keeps_both_sources_even_with_legacy_toggle(fixture,monkeypat
     service.run_inbox(owner)
     now[0]+=301
     result=service.run_inbox(owner)
-    assert calls == ['自定义规则']
+    assert len(calls) == 1 and '自定义规则' in calls[0]
     for drive in readers:
         assert result['drives'][drive]['ai_deferred'] == 1
         assert not mutations[drive].calls
@@ -156,9 +163,6 @@ def test_ai_failure_keeps_both_sources_even_with_legacy_toggle(fixture,monkeypat
 
 def test_ai_success_preserves_episode_and_strm_name(fixture,monkeypatch,tmp_path):
     service,owner,readers,mutations,notices,updates,now=fixture
-    def select(source,tags,notes,prompt):
-        return {'tags':['2160p','HEVC'], 'notes':[]}
-    monkeypatch.setattr(service.InboxNamer, '_request', staticmethod(select))
     for reader in readers.values():
         reader.files['/in'][0].name='Show.S01E01.2160p.HEVC.mkv'
     service.run_inbox(owner)
@@ -188,15 +192,12 @@ def test_ai_identity_uses_native_meta_for_numbered_007_movie(fixture,monkeypatch
         calls.append((meta,mtype))
         return movie
     monkeypatch.setattr(service,'recognize_media',recognize)
-    class AI:
-        def identify(self,source):
-            assert source.startswith('007.')
-            return {'title':'幽灵党','original_title':'Spectre','year':'2015',
-                    'media_type':'movie','season':None,'episode':None}
+    identity = dict(title="幽灵党", original_title="Spectre", year="2015",
+                    media_type="movie", season=None, episode=None)
     owner.chain=object()
     owner._sync_handler.build_transient_media_target=lambda payload,episodes=None: payload
     candidate=SimpleNamespace(item=SimpleNamespace(name='007.幽灵党.Spectre.2015.ULTRAHD.BluRay.2160p.iso'))
-    result=service.media_target(owner,owner._sync_handler,candidate,[],AI())
+    result=service.media_target(owner,owner._sync_handler,candidate,[],identity,{})
     assert result is not None
     assert result[0] is movie
     assert result[3] is None and result[4] is None
@@ -214,11 +215,10 @@ def test_007_iso_retries_verification_without_early_move(fixture, monkeypatch, t
     owner._sync_handler._platform_target = lambda *a: ("/media/Movies", source)
     readers["115"].files["/media/Movies"] = []
     readers["115"].ids["/media/Movies"] = "30"
-    monkeypatch.setattr(s.InboxNamer, "_request_identity", staticmethod(
-        lambda name, prompt: dict(title="无暇赴死", original_title="No Time to Die",
-                                  year="2021", media_type="movie", season=None, episode=None)))
     monkeypatch.setattr(s.InboxNamer, "_request", staticmethod(
-        lambda name, tags, notes, prompt: dict(tags=list(tags), notes=list(notes))))
+        lambda rows, system: json.dumps([dict(id=row["id"], title="无暇赴死", original_title="No Time to Die",
+            year="2021", media_type="movie", season=None, episode=None,
+            tags=list(row["tags"]), notes=list(row["notes"])) for row in rows])))
     calls = []
 
     def recognize(chain, *, meta, mtype, cache):
@@ -268,12 +268,11 @@ def test_batch_limit_does_not_starve_unattempted_files(fixture, monkeypatch):
     readers["115"].files["/in"] = [File(str(n), f"Show.S01E{n:02}.mkv") for n in range(1, 22)]
     calls = []
 
-    def reject(name, prompt):
-        calls.append(name)
-        return dict(title="Show", original_title="Show", year="1999",
-                    media_type="tv", season=1, episode=1)
+    def reject(rows, system):
+        calls.extend(row["filename"] for row in rows)
+        return json.dumps([dict(tv_result(row), year="1999") for row in rows])
 
-    monkeypatch.setattr(s.InboxNamer, "_request_identity", staticmethod(reject))
+    monkeypatch.setattr(s.InboxNamer, "_request", staticmethod(reject))
     s.run_inbox(owner)
     now[0] += 300
     batch = s.run_inbox(owner)["drives"]["115"]
@@ -283,3 +282,206 @@ def test_batch_limit_does_not_starve_unattempted_files(fixture, monkeypatch):
     s.run_inbox(owner)
     assert calls[20] == remaining
     assert not mutations["115"].calls
+
+
+def episodes(readers, count):
+    readers["quark"].files["/in"].clear()
+    readers["115"].files["/in"] = [
+        File(str(n), f"Show.S01E{n:02}.2160p.HEVC.mkv") for n in range(1, count + 1)]
+
+
+def test_twenty_episodes_one_request_reverse_order_and_single_verification(fixture, monkeypatch, tmp_path):
+    s, owner, readers, mutations, notices, updates, now = fixture
+    episodes(readers, 20)
+    requests, lookups = [], []
+    original = s.recognize_media
+
+    def recognize(*args, **kwargs):
+        lookups.append(kwargs["meta"].begin_episode)
+        return original(*args, **kwargs)
+
+    def request(rows, system):
+        requests.append(rows)
+        return json.dumps([tv_result(row) for row in reversed(rows)])
+
+    monkeypatch.setattr(s, "recognize_media", recognize)
+    monkeypatch.setattr(s.InboxNamer, "_request", staticmethod(request))
+    s.run_inbox(owner)
+    assert not requests
+    now[0] += 300
+    stats = s.run_inbox(owner)["drives"]["115"]
+    assert stats["ai_requests"] == len(requests) == len(lookups) == 1
+    assert stats["moved"] == len(notices) == len(list(tmp_path.rglob("*.strm"))) == 20
+    assert all(set(row) == {"id", "filename", "tags", "notes"} for row in requests[0])
+    assert all(f"S01E{int(fid):02}" in name for fid, _, name in mutations["115"].calls)
+
+
+def test_only_retry_incorrect_rows_and_never_apply_duplicate_or_swapped_results(fixture, monkeypatch):
+    s, owner, readers, mutations, _, _, now = fixture
+    episodes(readers, 4)
+    requests = []
+
+    def request(rows, system):
+        requests.append([row["id"] for row in rows])
+        result = []
+        for row in rows:
+            item = tv_result(row)
+            if row["id"] == 1:
+                item["episode"] = 3
+            if row["id"] == 2 and len(requests) == 1:
+                result.append(item)
+            if row["id"] == 3:
+                item["tags"] = ["AV1"]
+            result.append(item)
+        return json.dumps(result)
+
+    monkeypatch.setattr(s.InboxNamer, "_request", staticmethod(request))
+    s.run_inbox(owner)
+    now[0] += 300
+    stats = s.run_inbox(owner)["drives"]["115"]
+    assert requests[:3] == [[0, 1, 2, 3], [1, 2, 3], [1, 3]]
+    assert stats["ai_deferred"] == 2 and stats["moved"] == 2
+    assert {entry[0] for entry in mutations["115"].calls} == {"1", "3"}
+
+
+def test_broken_json_splits_and_recovers(fixture, monkeypatch):
+    s, owner, readers, _, _, _, now = fixture
+    episodes(readers, 4)
+    def request(rows, system):
+        return "truncated" if len(rows) > 2 else json.dumps([tv_result(row) for row in rows])
+    monkeypatch.setattr(s.InboxNamer, "_request", staticmethod(request))
+    s.run_inbox(owner)
+    now[0] += 300
+    stats = s.run_inbox(owner)["drives"]["115"]
+    assert stats["moved"] == 4 and stats["ai_requests"] == 3 and stats["ai_retries"] == 2
+
+
+def test_cache_rechecks_tmdb_after_move_failure(fixture, monkeypatch):
+    s, owner, readers, mutations, _, _, now = fixture
+    episodes(readers, 1)
+    owner._applied_config["auto_inbox_interval_minutes"] = 60
+    mutations["115"].fault = "noop"
+    calls = []
+    original = s.recognize_media
+    def recognize(*args, **kwargs):
+        calls.append(1)
+        return original(*args, **kwargs)
+    monkeypatch.setattr(s, "recognize_media", recognize)
+    s.run_inbox(owner)
+    now[0] += 3600
+    assert s.run_inbox(owner)["drives"]["115"]["review"] == 1
+    mutations["115"].fault = None
+    now[0] += 3600
+    stats = s.run_inbox(owner)["drives"]["115"]
+    assert stats["ai_cache_hits"] == stats["moved"] == 1
+    assert stats["ai_requests"] == 0 and len(calls) == 2
+
+
+def test_separate_directories_cache_and_payload_bounds(fixture, monkeypatch):
+    s, _, _, _, _, _, _ = fixture
+    from pathlib import PurePosixPath
+    rows_seen = []
+    def request(rows, system):
+        rows_seen.append(rows)
+        return json.dumps([tv_result(row) for row in rows])
+    monkeypatch.setattr(s.InboxNamer, "_request", staticmethod(request))
+    candidates = [scoped_inbox.Candidate(PurePosixPath("/in") / group,
+                  File(str(n), f"Show.S01E{n:02}." + "长" * 200 + ".mkv"))
+                  for n, group in enumerate(["A"] * 19 + ["B"], 1)]
+    stats = {}
+    results = s.InboxNamer().prepare(candidates, {}, lambda: True, stats, lambda msg: None)
+    assert len(results) == 20 and len(rows_seen) >= 3
+    assert len(rows_seen[-1]) == 1 and rows_seen[-1][0]["id"] == 19
+    assert all(len(json.dumps(rows, ensure_ascii=False, separators=(",", ":")).encode()) <= 12000
+               for rows in rows_seen)
+
+
+def test_five_bond_isos_one_request_five_independent_tmdb_checks(fixture, monkeypatch, tmp_path):
+    s, owner, readers, mutations, notices, _, now = fixture
+    films = [
+        ("大战皇家赌场", "Casino Royale", "2006"),
+        ("大破量子危机", "Quantum of Solace", "2008"),
+        ("大破天幕杀机", "Skyfall", "2012"),
+        ("幽灵党", "Spectre", "2015"),
+        ("无暇赴死", "No Time to Die", "2021"),
+    ]
+    readers["quark"].files["/in"].clear()
+    reader = readers["115"]
+    reader.files["/in"] = []
+    for index, (title, english, year) in enumerate(films):
+        filename = f"007.{title}.{english.replace(' ', '.')}.{year}.ULTRAHD.BluRay.2160p.HEVC.iso"
+        reader.files["/in"].append(File(str(index + 1), filename))
+        folder = f"/media/电影/007（系列）/007：{title} ({year})"
+        reader.files[folder] = []
+        reader.ids[folder] = str(index + 40)
+    calls = []
+    def request(rows, system):
+        responses = []
+        for row in reversed(rows):
+            title, english, year = films[row["id"]]
+            responses.append(dict(id=row["id"], title=title, original_title=english, year=year,
+                                  media_type="movie", season=None, episode=None,
+                                  tags=list(row["tags"]), notes=[]))
+        return json.dumps(responses)
+
+    def recognize(chain, *, meta, mtype, cache):
+        calls.append(meta.name)
+        return NS(type=mtype, tmdb_id=len(calls)+500, title="007：" + meta.name,
+                  original_title=meta.en_name, year=meta.year,
+                  tmdb_info={"belongs_to_collection": {"id": 645, "name": "James Bond Collection"}})
+
+    def target(root, sub, info, name, *args):
+        routing = load_module("utils.cloud_routing")
+        original = f"{info.title} ({info.year})/{name}"
+        path = routing.resolve_relative(routing.settings({"cloud_route_115_enabled": True}.get, "115"),
+                                        root, info, "", original, None, lambda path: [])
+        return str(Path(root) / path.parent), path.name
+
+    monkeypatch.setattr(s.InboxNamer, "_request", staticmethod(request))
+    monkeypatch.setattr(s, "recognize_media", recognize)
+    owner._sync_handler.build_transient_media_target = lambda payload, episodes=None: payload
+    owner._sync_handler._platform_target = target
+    s.run_inbox(owner)
+    now[0] += 300
+    stats = s.run_inbox(owner)["drives"]["115"]
+    assert stats["ai_requests"] == 1
+    assert stats["moved"] == len(set(calls)) == len(notices) == 5
+    assert len(list((tmp_path / "Drive-115/电影/007（系列）").rglob("*.iso.strm"))) == 5
+    assert all(films[int(fid)-1][0] in directory for fid, directory, _ in mutations["115"].calls)
+
+
+def test_mixed_directory_does_not_assign_one_title_to_other_files(fixture, monkeypatch):
+    s, _, _, _, _, _, _ = fixture
+    from pathlib import PurePosixPath
+    names = ["Show.S01E01.HEVC.mkv", "007.Spectre.2015.2160p.iso", "Other.S01E01.HEVC.mkv"]
+    candidates = [scoped_inbox.Candidate(PurePosixPath("/in"), File(str(i+1), name))
+                  for i, name in enumerate(names)]
+    calls = []
+    def request(rows, system):
+        calls.append([row["id"] for row in rows])
+        return json.dumps([
+            dict(id=1, title="幽灵党", original_title="Spectre", year="2015", media_type="movie",
+                 season=None, episode=None, tags=["2160p"], notes=[]) if row["id"] == 1
+            else tv_result(row) for row in rows])
+    monkeypatch.setattr(s.InboxNamer, "_request", staticmethod(request))
+    results = s.InboxNamer().prepare(candidates, {}, lambda: True, {}, lambda msg: None)
+    assert calls == [[0, 1, 2], [2]]
+    assert results[candidates[0].fingerprint]["media_type"] == "tv"
+    assert results[candidates[1].fingerprint]["original_title"] == "Spectre"
+    assert results[candidates[2].fingerprint] == "ai_source_mismatch"
+
+
+def test_prompt_change_drops_cached_decision(fixture, monkeypatch):
+    s, owner, readers, mutations, _, _, now = fixture
+    episodes(readers, 1)
+    mutations["115"].fault = "noop"
+    s.run_inbox(owner)
+    now[0] += 300
+    assert s.run_inbox(owner)["drives"]["115"]["review"] == 1
+    owner._applied_config["auto_inbox_ai_prompt"] = "保留片名"
+    mutations["115"].fault = None
+    now[0] += 300
+    assert s.run_inbox(owner)["drives"]["115"]["waiting_stable"] == 1
+    now[0] += 300
+    stats = s.run_inbox(owner)["drives"]["115"]
+    assert stats["ai_requests"] == stats["moved"] == 1 and not stats["ai_cache_hits"]
