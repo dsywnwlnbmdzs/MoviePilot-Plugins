@@ -25,7 +25,7 @@ from ...utils.bt_naming import NamingRejected
 from ...utils.scan_lifecycle import InboxProgress
 from ...utils.smart_strm import MediaName
 from ...utils.scoped_inbox import (InboxRejected, discover, exact_title, move_verified,
-                                  observe, offline_clear, roots, root_path, safe_name, inbox_interval)
+                                  observe, offline_clear, roots, root_path, safe_name, inbox_interval, cleanup_empty_parents)
 from ...utils.strm import StrmGenerator
 
 
@@ -213,7 +213,8 @@ def run_inbox(owner):
         for drive, prefix in (("115", "p115"), ("quark", "quark")):
             stats = counts[drive] = {"discovered": 0, "stable": 0, "moved": 0,
                                      "strm_created": 0, "strm_updated": 0, "review": 0,
-                                     "unrecognized": 0, "ai_named": 0, "ai_deferred": 0, "status": "running"}
+                                     "unrecognized": 0, "ai_named": 0, "ai_deferred": 0, "waiting_stable": 0,
+                                     "empty_dirs_removed": 0, "status": "running"}
             try:
                 provider = registry.get(drive)
             except KeyError:
@@ -254,13 +255,14 @@ def run_inbox(owner):
                 observations[drive] = (scope, observed)
                 stats["stable"] = len(ready)
                 ready_keys = {c.fingerprint for c in ready[:20]}
+                stats["waiting_stable"] = max(0, len(candidates) - len(ready_keys))
                 def source_parts(candidate):
                     return (DRIVE_NAMES[drive], "转存目录", *candidate.parent.relative_to(inbox).parts,
                             candidate.item.name)
                 for candidate in candidates:
                     progress.file("found", source_parts(candidate))
                     if candidate.fingerprint not in ready_keys:
-                        progress.file("deferred", source_parts(candidate), reason="waiting_stable_or_cooldown")
+                        progress.file("waiting_stable", source_parts(candidate), reason="waiting_stable_or_cooldown")
                 # Cap work per provider per run; defer the remaining stable files to the next pass.
                 for candidate in ready[:20]:
                     source = source_parts(candidate)
@@ -329,6 +331,19 @@ def run_inbox(owner):
                                 cloud_root=str(media), record_metadata=name_observations.__setitem__,
                                 record_inventory=inventory_rows.append, preserve_source_name=namer is not None)
                         progress.file("moved", source, (DRIVE_NAMES[drive], *relative, moved.name))
+                        try:
+                            removed_dirs = cleanup_empty_parents(
+                                reader, mutation, candidate.parent, inbox, current
+                            )
+                            stats["empty_dirs_removed"] += len(removed_dirs)
+                            for removed_dir in removed_dirs:
+                                relative_removed = PurePosixPath(removed_dir).relative_to(inbox).parts
+                                progress.file("directory_removed",
+                                              (DRIVE_NAMES[drive], "转存目录", *relative_removed))
+                        except Exception as cleanup_error:
+                            logger.warning(
+                                f"Empty inbox directory cleanup deferred: {drive} ({type(cleanup_error).__name__})"
+                            )
                         if not strm_path or outcome not in {"created", "updated", "unchanged"}:
                             raise InboxRejected("STRM conflict after confirmed move")
                         progress.file(outcome, tuple(strm_path.relative_to(local).parts))
@@ -372,7 +387,7 @@ def run_inbox(owner):
                         progress.file("deferred", source, reason=type(error).__name__)
                         logger.warning(f"Inbox item deferred: {drive} ({type(error).__name__})")
                 stats["status"] = "review" if stats["review"] or stats["unrecognized"] else "complete"
-                progress.message(f"{drive}：整理结束，移库 {stats['moved']}，待检查 {stats['review'] + stats['unrecognized']}")
+                progress.message(f"{drive}：整理结束，待处理 {stats['waiting_stable']}，移库 {stats['moved']}，清理空目录 {stats['empty_dirs_removed']}，待检查 {stats['review'] + stats['unrecognized']}")
             except Exception as error:
                 observations.pop(drive, None)
                 stats["status"] = "review"
