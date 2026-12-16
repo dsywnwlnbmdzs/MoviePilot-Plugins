@@ -131,6 +131,7 @@ export function useStrmScan(api, busy, task = "scan") {
             show(data)
           }
           stop()
+          if (task === "inbox" && state.open) monitorInbox()
           return
         }
       } catch {
@@ -138,6 +139,7 @@ export function useStrmScan(api, busy, task = "scan") {
         if (++failures >= 3 && !pending) {
           state.notice = "暂时无法读取进度，请稍后重新查看。后台任务不受影响。"
           stop()
+          if (task === "inbox" && state.open) monitorInbox()
           return
         }
         state.notice = "暂时无法读取进度，正在重试…"
