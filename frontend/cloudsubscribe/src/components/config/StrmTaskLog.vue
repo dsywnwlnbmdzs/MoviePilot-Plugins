@@ -107,7 +107,7 @@ const data = computed(() => props.data)
 const inbox = computed(() => props.mode === "inbox")
 const naming = computed(() => props.mode !== "scan" && !inbox.value)
 const preview = computed(() => props.mode === "preview")
-const title = computed(() => inbox.value ? "转存目录整理日志" : preview.value ? "整理预览日志" : naming.value ? "整理日志" : "扫描日志")
+const title = computed(() => data.value?.mode === "rename" ? "文件管理改名日志" : data.value?.mode === "delete" ? "文件管理删除日志" : inbox.value ? "转存目录整理日志" : preview.value ? "整理预览日志" : naming.value ? "整理日志" : "扫描日志")
 const actions = {
   found: "读取", created: "新增", unchanged: "保留", updated: "更新",
   deferred: "待处理", recognizing: "分析命名", ai_named: "AI 命名", normalized: "规范命名",

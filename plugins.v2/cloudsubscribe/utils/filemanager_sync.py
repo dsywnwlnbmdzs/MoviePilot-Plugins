@@ -119,7 +119,9 @@ def reconcile(*, event, cloud, extensions, root, provider, reader, reference, ke
     try:
         if organizer.inventory:
             save_names(names)
+            progress.emit(90, f"媒体名称索引已更新 {len(names)} 条", force=True)
             inventory.save(organizer.inventory, complete=False)
+            progress.emit(95, f"集数索引已更新 {len(organizer.inventory)} 条", force=True)
         if result.conflicts or result.invalid:
             inventory.invalidate()
         elif cleanup and organizer.vacated_dirs:
@@ -133,7 +135,7 @@ def reconcile(*, event, cloud, extensions, root, provider, reader, reference, ke
         raise
     finally:
         if current() and changed:
-            progress.emit(98, "Emby 刷新结果 " + refresh(True), force=True)
+            progress.emit(98, "Emby " + refresh(True), force=True)
     return result
 
 
@@ -232,6 +234,8 @@ def remove_confirmed(*, inventory, identities, current, origin, progress, refres
                         folders[parent] = organizer.directory_ids[parent]
             if skipped:
                 db.execute("UPDATE cs_episode_snapshot SET complete=0 WHERE scope=?", (inventory.scope,))
+        if removed:
+            progress.emit(95, f"媒体名称索引、集数索引各移除 {removed} 条", force=True)
         if cleanup and folders:
             with directory_fd(inventory.root) as fd:
                 _prune_empty(fd, folders, current, progress.file, {"directories_removed": 0})
@@ -240,5 +244,5 @@ def remove_confirmed(*, inventory, identities, current, origin, progress, refres
         raise
     finally:
         if removed and current():
-            progress.emit(98, "Emby 刷新结果 " + refresh(True), force=True)
+            progress.emit(98, "Emby " + refresh(True), force=True)
     return removed, skipped
