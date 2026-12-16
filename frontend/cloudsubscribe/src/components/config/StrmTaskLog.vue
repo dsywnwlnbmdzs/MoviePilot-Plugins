@@ -38,7 +38,7 @@
         <strong>{{ drive === 'quark' ? '夸克' : drive }} · {{ driveState(item) }}</strong>
         <span v-if="item.error_type" class="text-error"> {{ item.error_type }}</span>
         <div v-if="inbox && item.discovered != null">
-          发现 {{ item.discovered }} · 稳定 {{ item.stable }} · 已移库 {{ item.moved }} · AI 命名 {{ item.ai_named || 0 }}
+          发现 {{ item.discovered }} · 待处理 {{ item.waiting_stable || 0 }} · 可处理 {{ item.stable }} · 已移库 {{ item.moved }} · 清理空目录 {{ item.empty_dirs_removed || 0 }} · AI 命名 {{ item.ai_named || 0 }}
           · STRM 新增 {{ item.strm_created || 0 }} · 更新 {{ item.strm_updated || 0 }} · 待检查 {{ (item.review || 0) + (item.unrecognized || 0) }}
         </div>
         <div v-if="item.directories != null">
@@ -110,7 +110,7 @@ const preview = computed(() => props.mode === "preview")
 const title = computed(() => data.value?.mode === "rename" ? "文件管理改名日志" : data.value?.mode === "delete" ? "文件管理删除日志" : inbox.value ? "转存目录整理日志" : preview.value ? "整理预览日志" : naming.value ? "整理日志" : "扫描日志")
 const actions = {
   found: "读取", created: "新增", unchanged: "保留", updated: "更新",
-  deferred: "待处理", recognizing: "分析命名", ai_named: "AI 命名", normalized: "规范命名",
+  deferred: "待人工检查", waiting_stable: "待处理（等待复核）", recognizing: "分析命名", ai_named: "AI 命名", normalized: "规范命名",
   moved: "已迁移", deleted: "已删除", conflict: "冲突", invalid: "无效",
   directory_removed: "清理空目录", iso: "已移除旧链接", plan_move: "拟迁移", plan_create: "拟新增",
 }

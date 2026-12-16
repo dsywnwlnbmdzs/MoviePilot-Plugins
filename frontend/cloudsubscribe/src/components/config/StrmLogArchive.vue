@@ -43,7 +43,7 @@ const cursor = ref(0), nextCursor = ref(0), previous = ref([])
 const modes = { rename: "文件管理改名", delete: "文件管理删除", normal: "全盘扫描", preview: "整理预览", apply: "执行整理", inbox: "转存目录整理" }
 const actions = {
   found: "读取", created: "新增", unchanged: "保留", updated: "更新", moved: "已迁移",
-  deferred: "待处理", recognizing: "分析命名", ai_named: "AI 命名", normalized: "规范命名",
+  deferred: "待人工检查", waiting_stable: "待处理（等待复核）", recognizing: "分析命名", ai_named: "AI 命名", normalized: "规范命名",
   deleted: "已删除", conflict: "冲突", invalid: "无效", directory_removed: "清理空目录",
   iso: "已移除旧链接", plan_move: "拟迁移", plan_create: "拟新增",
 }

@@ -22,7 +22,7 @@ class UnifiedContracts(unittest.TestCase):
         match = re.search(r'^\s*plugin_version\s*=\s*"([^"]+)"', source, re.M)
         self.assertIsNotNone(match)
         self.assertEqual(match.group(1), expected)
-        self.assertEqual(expected, "1.7.23")
+        self.assertEqual(expected, "1.7.24")
 
     @unittest.skipUnless(sys.version_info >= (3, 14), "full syntax check runs inside Python 3.14 candidate")
     def test_runtime_python_syntax(self):
@@ -58,6 +58,11 @@ class UnifiedContracts(unittest.TestCase):
         self.assertIn('InboxNamer(config.get("auto_inbox_ai_prompt"))', inbox)
         self.assertIn('system = inbox_system_prompt(prompt)', naming)
         self.assertIn('self._request(source, tags, notes, self.prompt)', naming)
+        self.assertIn('def identify(self, source)', naming)
+        self.assertIn('namer.identify(name)', inbox)
+        self.assertIn('media_target(owner, handler, candidate, subscriptions, namer)', inbox)
+        self.assertIn('AI is the primary identity extractor', inbox)
+
         self.assertIn('key: "auto_inbox_ai_prompt"', fields)
         self.assertNotIn('auto_inbox_ai_naming', fields)
         self.assertIn('type: "prompt-dialog"', fields)
@@ -67,6 +72,18 @@ class UnifiedContracts(unittest.TestCase):
         self.assertIn("openPromptDialog(field)", section)
         self.assertIn('props.config[field.key] = String(promptDraft.value || "").trim()', section)
 
+    def test_inbox_log_polling_is_read_only_and_live(self):
+        hook = (ROOT / "frontend/cloudsubscribe/src/composables/useStrmScan.js").read_text(encoding="utf-8")
+        panel = (ROOT / "frontend/cloudsubscribe/src/components/config/StrmScanPanel.vue").read_text(encoding="utf-8")
+        api = (ROOT / "frontend/cloudsubscribe/src/api/config.js").read_text(encoding="utf-8")
+        self.assertIn("function monitorInbox()", hook)
+        self.assertIn("setInterval(poll, 2000)", hook)
+        self.assertIn("read(statusAction)", hook)
+        self.assertIn("action === statusAction", hook)
+        self.assertIn('request("inbox_status")', panel)
+        self.assertIn('client.get("inbox/status"', api)
+        monitor = hook.split("function monitorInbox()", 1)[1].split("function start(action)", 1)[0]
+        self.assertNotIn("read(task)", monitor)
     def test_naming_preview_never_enables_cleanup(self):
         source = (PLUGIN / "__init__.py").read_text(encoding="utf-8")
         self.assertIn('cleanup = naming_mode == "normal" and config.get("scoped_strm_cleanup_enabled") is True', source)

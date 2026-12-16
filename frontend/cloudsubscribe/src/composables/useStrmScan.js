@@ -34,10 +34,15 @@ export function useStrmScan(api, busy, task = "scan") {
   const state = reactive({ open: false, data: null, notice: "", seconds: 0 })
   let generation = 0
   let timer, clock
+  let monitorTimer
+  let monitorGeneration = 0
+  let monitorInFlight = false
   function stop() {
     generation++
     clearTimeout(timer)
     clearInterval(clock)
+    clearInterval(monitorTimer)
+    monitorGeneration++
     if (busy.value === task || busy.value === statusAction) busy.value = ""
   }
   onBeforeUnmount(stop)
@@ -63,8 +68,40 @@ export function useStrmScan(api, busy, task = "scan") {
     return data
   }
 
+  // Inbox status polling only reads the current runtime snapshot. It never starts
+  // an inbox run; the scheduler and the explicit POST remain the only executors.
+  function monitorInbox() {
+    if (task !== "inbox" || !state.open || monitorTimer) return
+    const id = ++monitorGeneration
+    const poll = async () => {
+      if (id !== monitorGeneration || monitorInFlight || busy.value === task) return
+      monitorInFlight = true
+      try {
+        const data = await read(statusAction)
+        if (id !== monitorGeneration) return
+        show(data)
+      } catch {
+        // A transient status read failure must not stop scheduled processing.
+      } finally {
+        monitorInFlight = false
+      }
+    }
+    poll()
+    monitorTimer = setInterval(poll, 2000)
+  }
+
   function start(action) {
     if (busy.value) return
+    if (task === "inbox" && action === statusAction) {
+      state.open = true
+      monitorInbox()
+      return
+    }
+    if (task === "inbox") {
+      clearInterval(monitorTimer)
+      monitorTimer = null
+      monitorGeneration++
+    }
     const id = ++generation
     busy.value = action
     Object.assign(state, { open: true, data: null, seconds: 0, notice: "" })
@@ -94,6 +131,7 @@ export function useStrmScan(api, busy, task = "scan") {
             show(data)
           }
           stop()
+          if (task === "inbox" && state.open) monitorInbox()
           return
         }
       } catch {
@@ -101,6 +139,7 @@ export function useStrmScan(api, busy, task = "scan") {
         if (++failures >= 3 && !pending) {
           state.notice = "暂时无法读取进度，请稍后重新查看。后台任务不受影响。"
           stop()
+          if (task === "inbox" && state.open) monitorInbox()
           return
         }
         state.notice = "暂时无法读取进度，正在重试…"
@@ -122,6 +161,7 @@ export function useStrmScan(api, busy, task = "scan") {
       } else {
         show(data)
         stop()
+        if (task === "inbox" && state.open) monitorInbox()
       }
     }).catch(() => {
       if (id !== generation) return
@@ -131,5 +171,5 @@ export function useStrmScan(api, busy, task = "scan") {
       poll()
     })
   }
-  return { state, start }
+  return { state, start, monitorInbox }
 }
