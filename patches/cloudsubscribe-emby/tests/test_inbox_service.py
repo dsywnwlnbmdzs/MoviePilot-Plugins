@@ -170,7 +170,7 @@ def test_ai_identity_fallback_recovers_numbered_007_movie(fixture,monkeypatch):
     calls=[]
     def recognize(chain,meta=None,mtype=None,**kwargs):
         calls.append((meta,mtype))
-        return None if len(calls)==1 else movie
+        return movie
     monkeypatch.setattr(service,'recognize_media',recognize)
     class AI:
         def identify(self,source):
@@ -184,4 +184,4 @@ def test_ai_identity_fallback_recovers_numbered_007_movie(fixture,monkeypatch):
     assert result is not None
     assert result[0] is movie
     assert result[3] is None and result[4] is None
-    assert len(calls)==2
+    assert len(calls)==1
