@@ -159,3 +159,29 @@ def test_ai_success_preserves_episode_and_strm_name(fixture,monkeypatch,tmp_path
         name='Show.2024.S01E01.2160p.HEVC'
         assert mutations[drive].calls == [('1','/media/TV',name+'.mkv')]
         assert (tmp_path/('Drive-'+drive.capitalize())/'TV'/(name+'.strm')).exists()
+
+
+def test_ai_identity_fallback_recovers_numbered_007_movie(fixture,monkeypatch):
+    service,owner,readers,mutations,notices,updates,now=fixture
+    from types import SimpleNamespace
+    movie=SimpleNamespace(tmdb_id=1001,type=MediaType.MOVIE,title='幽灵党',
+                          original_title='Spectre',en_title='Spectre',year='2015',
+                          number_of_seasons=0,genre_ids=[])
+    calls=[]
+    def recognize(chain,meta=None,mtype=None,**kwargs):
+        calls.append((meta,mtype))
+        return None if len(calls)==1 else movie
+    monkeypatch.setattr(service,'recognize_media',recognize)
+    class AI:
+        def identify(self,source):
+            assert source.startswith('007.')
+            return {'title':'幽灵党','original_title':'Spectre','year':'2015',
+                    'media_type':'movie','season':None,'episode':None}
+    owner.chain=object()
+    owner._sync_handler.build_transient_media_target=lambda payload,episodes=None: payload
+    candidate=SimpleNamespace(item=SimpleNamespace(name='007.幽灵党.Spectre.2015.ULTRAHD.BluRay.2160p.iso'))
+    result=service.media_target(owner,owner._sync_handler,candidate,[],AI())
+    assert result is not None
+    assert result[0] is movie
+    assert result[3] is None and result[4] is None
+    assert len(calls)==2
