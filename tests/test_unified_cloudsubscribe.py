@@ -22,7 +22,7 @@ class UnifiedContracts(unittest.TestCase):
         match = re.search(r'^\s*plugin_version\s*=\s*"([^"]+)"', source, re.M)
         self.assertIsNotNone(match)
         self.assertEqual(match.group(1), expected)
-        self.assertEqual(expected, "1.7.22")
+        self.assertEqual(expected, "1.7.23")
 
     @unittest.skipUnless(sys.version_info >= (3, 14), "full syntax check runs inside Python 3.14 candidate")
     def test_runtime_python_syntax(self):
@@ -59,7 +59,13 @@ class UnifiedContracts(unittest.TestCase):
         self.assertIn('system = inbox_system_prompt(prompt)', naming)
         self.assertIn('self._request(source, tags, notes, self.prompt)', naming)
         self.assertIn('key: "auto_inbox_ai_prompt"', fields)
-        self.assertIn('config.auto_inbox_enabled && config.auto_inbox_ai_naming', fields)
+        self.assertNotIn('auto_inbox_ai_naming', fields)
+        self.assertIn('type: "prompt-dialog"', fields)
+        self.assertIn('target["auto_inbox_ai_naming"] = True', cfg)
+        self.assertNotIn('config.get("auto_inbox_ai_naming")', inbox)
+        section = (ROOT / "frontend/cloudsubscribe/src/components/config/ConfigSection.vue").read_text(encoding="utf-8")
+        self.assertIn("openPromptDialog(field)", section)
+        self.assertIn('props.config[field.key] = String(promptDraft.value || "").trim()', section)
 
     def test_naming_preview_never_enables_cleanup(self):
         source = (PLUGIN / "__init__.py").read_text(encoding="utf-8")
