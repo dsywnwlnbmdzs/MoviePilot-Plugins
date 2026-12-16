@@ -11,7 +11,7 @@ from .strm_naming import english_title
 from ...utils.bt_naming import (NamingRejected, evidence, identity_prefix, is_standard,
                                 render, normalize_inbox_prompt)
 
-MAX_FILES = 20
+MAX_REQUEST_FILES = 20
 MAX_DATA_BYTES = 12000
 MAX_EXTRA_REQUESTS = 6
 FIELDS = {"id", "title", "original_title", "year", "media_type", "season", "episode", "tags", "notes"}
@@ -84,11 +84,23 @@ class InboxNamer:
         self.system = batch_prompt(self.prompt)
         self.unavailable = False
 
+    @staticmethod
+    def batches(candidates):
+        """Process each directory in bounded chunks without limiting the full pass."""
+        groups = defaultdict(list)
+        for candidate in candidates:
+            groups[candidate.parent].append(candidate)
+        for group in groups.values():
+            for start in range(0, len(group), MAX_REQUEST_FILES):
+                yield group[start:start + MAX_REQUEST_FILES]
+
     def prepare(self, candidates, cache, current, stats, message):
         """Return a decision or a rejection per fingerprint. Never correlate by response order."""
         results = {}
         groups = defaultdict(list)
-        stats.update(ai_requests=0, ai_cache_hits=0, ai_retries=0)
+        for key in ("ai_requests", "ai_cache_hits", "ai_retries"):
+            stats.setdefault(key, 0)
+        previous_retries = stats["ai_retries"]
         for index, candidate in enumerate(candidates):
             fp = candidate.fingerprint
             if fp in cache:
@@ -103,7 +115,7 @@ class InboxNamer:
             if not rows or not current() or self.unavailable:
                 return
             if retry:
-                if stats["ai_retries"] >= MAX_EXTRA_REQUESTS:
+                if stats["ai_retries"] - previous_retries >= MAX_EXTRA_REQUESTS:
                     return
                 stats["ai_retries"] += 1
             stats["ai_requests"] += 1
@@ -145,7 +157,7 @@ class InboxNamer:
         for group in groups.values():
             batch = []
             for row in group:
-                if batch and (len(batch) >= MAX_FILES or len(encode(batch + [row]).encode()) > MAX_DATA_BYTES):
+                if batch and (len(batch) >= MAX_REQUEST_FILES or len(encode(batch + [row]).encode()) > MAX_DATA_BYTES):
                     analyze(batch)
                     batch = []
                 if len(encode([row]).encode()) <= MAX_DATA_BYTES:

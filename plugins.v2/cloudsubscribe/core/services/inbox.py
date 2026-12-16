@@ -22,7 +22,7 @@ from ..api.media_view import save_names, episode_inventory
 from ...utils.account_strm import DRIVE_NAMES, account_root, enabled, sign_path, playback_origin
 from ...utils.smart_strm import write_managed, output_name
 from .strm_naming import english_title
-from .inbox_naming import InboxNamer, MAX_FILES
+from .inbox_naming import InboxNamer
 from ...utils.bt_naming import NamingRejected
 from ...utils.scan_lifecycle import InboxProgress
 from ...utils.smart_strm import MediaName
@@ -189,6 +189,18 @@ def refresh_scanned_emby(owner, changed):
         return "retry_pending"
 
 
+# Space out provider mutations even when directory and media checks are cached.
+MOVE_INTERVAL = 0.25
+
+
+def native_pending(owner, handler):
+    return bool(getattr(owner, "_sync_running", False)
+                or getattr(owner, "_subscribe_search_pending", None)
+                or getattr(owner, "_subscribe_search_active", None)
+                or handler.get_pending_finalize_tasks()
+                or (owner._cross_transfer_manager and owner._cross_transfer_manager.list(active_only=True)))
+
+
 def run_inbox(owner):
     """Use the existing recognition, naming and provider adapters without changing the active drive."""
     config = owner._applied_config or {}
@@ -217,8 +229,7 @@ def run_inbox(owner):
         if not manager or not handler or stop is None or stop.is_set() or not listener or not listener.running:
             return progress.finish({"status": "unavailable", "drives": counts})
         # Do not compete with the native postprocessor or any active cross-disk transfer.
-        if handler.get_pending_finalize_tasks() or (owner._cross_transfer_manager and
-                                                   owner._cross_transfer_manager.list(active_only=True)):
+        if native_pending(owner, handler):
             return progress.finish({"status": "native_tasks_pending", "drives": counts})
         registry = manager.registry
         key = owner._scoped_strm_key
@@ -241,7 +252,6 @@ def run_inbox(owner):
         owner._inbox_observations = (state_key, observations)
         with SessionFactory() as db:
             subscriptions = list(SubscribeOper(db=db).list("N,R") or [])
-        now = time.monotonic()
         for drive, prefix in (("115", "p115"), ("quark", "quark")):
             stats = counts[drive] = {"discovered": 0, "stable": 0, "moved": 0,
                                      "strm_created": 0, "strm_updated": 0, "review": 0,
@@ -285,13 +295,14 @@ def run_inbox(owner):
                 if not old or len(old) != 4 or old[0] != scope:
                     old = (scope, {}, set(), {})
                 retryable = old[2]
+                now = time.monotonic()
                 ready, observed = observe(candidates, old[1], now, retryable=retryable,
                                           max_gap_seconds=max(1800, interval * 120 + 60))
                 retryable.intersection_update(observed)
                 cache = {fp: value for fp, value in old[3].items() if fp in observed}
                 observations[drive] = (scope, observed, retryable, cache)
-                ready_keys = {c.fingerprint for c in ready[:MAX_FILES]}
-                stats["queued"] = len(ready) - len(ready_keys)
+                ready_keys = {c.fingerprint for c in ready}
+                stats.update(queued=len(ready), ai_requests=0, ai_cache_hits=0, ai_retries=0, batches=0)
                 stats["cooldown"] = 0
                 stats["stable"] = sum(now - first >= STABLE_SECONDS for first, _, _ in observed.values())
                 stats["waiting_stable"] = len(candidates) - stats["stable"]
@@ -306,29 +317,47 @@ def run_inbox(owner):
                         delay = retry_delay(fp, retryable)
                         if now - first < STABLE_SECONDS:
                             reason = "等待文件稳定，需两次扫描间隔至少 5 分钟"
-                        elif now - attempted < delay:
+                        else:
                             stats["cooldown"] += 1
                             reason = f"等待重试，约 {ceil(delay - (now - attempted))} 秒后可重试"
-                        else:
-                            reason = f"本轮已达 {MAX_FILES} 个文件上限，排队等候下轮"
                         progress.file("waiting_stable", source_parts(candidate), reason=reason)
-                # Cap work per provider per run; defer the remaining stable files to the next pass.
-                selected = ready[:MAX_FILES]
                 series_cache = {}
-                decisions = namer.prepare(selected, cache, current, stats,
-                                          lambda msg: progress.message(f"{drive}：{msg}"))
-                for index, candidate in enumerate(selected):
+                next_move = 0.0
+
+                def available():
+                    return current() and not native_pending(owner, handler)
+
+                def batches():
+                    # Yield one batch at a time so the previous batch has finished moving
+                    # before spending tokens on more files. Never rescan the inbox here.
+                    for selected in namer.batches(ready):
+                        if not available():
+                            return
+                        if stats["batches"] and provider.supports(CloudDriveCapability.OFFLINE_TASKS):
+                            with manager._registration_lock:
+                                if not current() or not offline_clear(offline.get_offline_task_list_snapshot(force=True)):
+                                    observations.pop(drive, None)
+                                    progress.message(f"{drive}：离线任务状态变化，暂停整理")
+                                    return
+                        stats["batches"] += 1
+                        progress.message(f"{drive}：第 {stats['batches']} 批，{len(selected)} 个文件，"
+                                         f"剩余 {stats['queued']} 个（含本批）")
+                        decisions = namer.prepare(selected, cache, available, stats,
+                                                  lambda msg: progress.message(f"{drive}：{msg}"))
+                        for candidate in selected:
+                            yield candidate, decisions.get(candidate.fingerprint, "ai_unavailable")
+
+                for candidate, identity in batches():
                     source = source_parts(candidate)
                     fp = candidate.fingerprint
-                    first, last, _ = observed[fp]
+                    previous = observed[fp]
+                    if not available():
+                        break
+                    stats["queued"] -= 1
                     try:
-                        if not current():
-                            stats["queued"] += len(ready_keys) - index
-                            break
-                        observed[fp] = (first, last, now)
+                        observed[fp] = (previous[0], previous[1], time.monotonic())
                         retryable.add(fp)
                         progress.file("recognizing", source)
-                        identity = decisions.get(fp, "ai_unavailable")
                         if isinstance(identity, str):
                             raise NamingRejected(identity)
                         identified = media_target(owner, handler, candidate, subscriptions, identity, series_cache)
@@ -369,11 +398,15 @@ def run_inbox(owner):
                             raise InboxRejected("STRM destination exists")
                         # Validate the source reference before any remote mutation.
                         signed_reference(provider, reference, candidate.item, key, route, origin)
+                        delay = next_move - time.monotonic()
+                        if delay > 0:
+                            stop.wait(delay)
                         with manager._registration_lock:
-                            if handler.get_pending_finalize_tasks() or (owner._cross_transfer_manager and
-                                                                        owner._cross_transfer_manager.list(active_only=True)):
-                                stats["queued"] += len(ready_keys) - index
+                            if not available():
+                                observed[fp] = previous
+                                stats["queued"] += 1
                                 break
+                            next_move = time.monotonic() + MOVE_INTERVAL
                             moved = move_verified(reader, mutation, candidate, inbox, media,
                                                  target_dir, target_name, current)
                             cache.pop(fp, None)
@@ -452,6 +485,10 @@ def run_inbox(owner):
                         stats["review"] += 1
                         progress.file("deferred", source, reason=type(error).__name__)
                         logger.warning(f"Inbox item deferred: {drive} ({type(error).__name__})")
+                interrupted = stats["queued"] and not available()
+                if stats["queued"]:
+                    reason = "优先处理订阅或跨盘任务" if interrupted and current() else "本轮暂停"
+                    progress.message(f"{drive}：{reason}，剩余 {stats['queued']} 个文件留待下轮")
                 review = stats["review"] + stats["unrecognized"]
                 waiting = stats["waiting_stable"] + stats["cooldown"] + stats["queued"]
                 stats["status"] = "review" if review else "partial" if waiting else "complete"
@@ -460,6 +497,8 @@ def run_inbox(owner):
                 progress.message(f"{drive}：整理结束，等待稳定 {stats['waiting_stable']}，冷却 {stats['cooldown']}，"
                                  f"排队 {stats['queued']}，移库 {stats['moved']}，"
                                  f"清理空目录 {stats['empty_dirs_removed']}，待检查 {review}")
+                if interrupted:
+                    break
             except Exception as error:
                 observations.pop(drive, None)
                 stats["status"] = "review"

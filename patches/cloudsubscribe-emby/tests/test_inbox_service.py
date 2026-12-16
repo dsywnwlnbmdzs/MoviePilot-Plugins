@@ -80,6 +80,7 @@ def fixture(monkeypatch,tmp_path):
     service=importlib.util.module_from_spec(spec);spec.loader.exec_module(service)
     monkeypatch.setattr(service.InboxNamer, "_request", staticmethod(
         lambda rows, system: json.dumps([tv_result(row) for row in rows])))
+    monkeypatch.setattr(service, "MOVE_INTERVAL", 0)
     readers={d:Reader() for d in ('115','quark')}
     mutations={d:Mutation(r) for d,r in readers.items()}
     providers={}
@@ -262,7 +263,7 @@ def test_007_iso_retries_verification_without_early_move(fixture, monkeypatch, t
     assert not updates
 
 
-def test_batch_limit_does_not_starve_unattempted_files(fixture, monkeypatch):
+def test_failed_first_batch_does_not_block_next_batch(fixture, monkeypatch):
     s, owner, readers, mutations, _, _, now = fixture
     readers["quark"].files["/in"].clear()
     readers["115"].files["/in"] = [File(str(n), f"Show.S01E{n:02}.mkv") for n in range(1, 22)]
@@ -276,11 +277,9 @@ def test_batch_limit_does_not_starve_unattempted_files(fixture, monkeypatch):
     s.run_inbox(owner)
     now[0] += 300
     batch = s.run_inbox(owner)["drives"]["115"]
-    assert batch["queued"] == 1 and batch["ai_deferred"] == len(calls) == 20
-    remaining, = {f.name for f in readers["115"].files["/in"]} - set(calls)
-    now[0] += 300
-    s.run_inbox(owner)
-    assert calls[20] == remaining
+    assert batch["queued"] == 0 and batch["ai_deferred"] == len(calls) == 21
+    assert batch["batches"] == batch["ai_requests"] == 2
+    assert len(set(calls)) == 21
     assert not mutations["115"].calls
 
 
@@ -485,3 +484,79 @@ def test_prompt_change_drops_cached_decision(fixture, monkeypatch):
     now[0] += 300
     stats = s.run_inbox(owner)["drives"]["115"]
     assert stats["ai_requests"] == stats["moved"] == 1 and not stats["ai_cache_hits"]
+
+
+@pytest.mark.parametrize("count", [21, 50, 188])
+def test_all_ready_files_processed_in_one_pass(fixture, monkeypatch, tmp_path, count):
+    s, owner, readers, mutations, notices, _, now = fixture
+    episodes(readers, count)
+    batches = []
+    def request(rows, system):
+        batches.append((len(rows), len(mutations["115"].calls)))
+        return json.dumps([tv_result(row) for row in reversed(rows)])
+    monkeypatch.setattr(s.InboxNamer, "_request", staticmethod(request))
+    s.run_inbox(owner)
+    assert not batches
+    now[0] += 300
+    result = s.run_inbox(owner)
+    stats = result["drives"]["115"]
+    assert batches == [(min(20, count - start), start) for start in range(0, count, 20)]
+    assert stats["batches"] == stats["ai_requests"] == len(batches)
+    assert stats["moved"] == len(notices) == len(list(tmp_path.rglob("*.strm"))) == count
+    assert len({fid for fid, _, _ in mutations["115"].calls}) == count
+    assert result["status"] == "complete" and stats["queued"] == 0
+
+
+@pytest.mark.parametrize("priority", ["subscription", "cross", "finalize"])
+def test_priority_between_batches_releases_locks_and_resumes(fixture, monkeypatch, priority):
+    s, owner, readers, mutations, _, _, now = fixture
+    episodes(readers, 25)
+    active = [False]
+    original = mutations["115"].move_file
+    def move(*args):
+        value = original(*args)
+        if len(mutations["115"].calls) == 20:
+            active[0] = True
+            if priority == "subscription":
+                owner._subscribe_search_pending = {1: True}
+        return value
+    monkeypatch.setattr(mutations["115"], "move_file", move)
+    owner._cross_transfer_manager.list = lambda **kw: [1] if priority == "cross" and active[0] else []
+    owner._sync_handler.get_pending_finalize_tasks = lambda: [1] if priority == "finalize" and active[0] else []
+    s.run_inbox(owner)
+    now[0] += 300
+    result = s.run_inbox(owner)
+    stats = result["drives"]["115"]
+    assert result["status"] == "partial" and stats["queued"] == 5
+    assert stats["moved"] == 20 and stats["ai_requests"] == 1
+    assert not s.sync_lock.locked() and not owner._scoped_scan_lock.locked()
+    active[0] = False
+    owner._subscribe_search_pending = {}
+    now[0] += 300
+    stats = s.run_inbox(owner)["drives"]["115"]
+    assert stats["queued"] == 0 and stats["moved"] == 5
+    assert len({fid for fid, _, _ in mutations["115"].calls}) == len(mutations["115"].calls) == 25
+
+
+def test_discovery_over_three_thousand_entries(fixture):
+    s, owner, readers, _, _, _, _ = fixture
+    episodes(readers, 3001)
+    stats = s.run_inbox(owner)["drives"]["115"]
+    assert stats["discovered"] == stats["waiting_stable"] == 3001
+    assert not stats["ai_requests"]
+
+
+def test_moves_are_paced_and_interruptible(fixture, monkeypatch):
+    s, owner, readers, _, _, _, now = fixture
+    episodes(readers, 3)
+    waits = []
+    monkeypatch.setattr(s, "MOVE_INTERVAL", 0.25)
+    def wait(delay):
+        waits.append(delay)
+        owner._stop_event.set()
+    monkeypatch.setattr(owner._stop_event, "wait", wait)
+    s.run_inbox(owner)
+    now[0] += 300
+    stats = s.run_inbox(owner)["drives"]["115"]
+    assert waits == [0.25]
+    assert stats["queued"] == 2 and stats["moved"] == 1

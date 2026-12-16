@@ -69,7 +69,7 @@ class Candidate:
         return (str(self.parent), *file_key(self.item))
 
 
-def discover(reader, inbox, extensions, *, current, max_entries=3000, max_depth=16):
+def discover(reader, inbox, extensions, *, current, max_entries=None, max_depth=16):
     reader.refresh_directories()
     directory_id, listing = entries(reader, inbox)
     if directory_id is None:
@@ -83,7 +83,7 @@ def discover(reader, inbox, extensions, *, current, max_entries=3000, max_depth=
         parent, listing, depth = queue.pop()
         for item in listing:
             count += 1
-            if (count > max_entries or not item.id
+            if ((max_entries is not None and count > max_entries) or not item.id
                     or not (safe_name(item.name) if item.is_directory else safe_cloud_source(item.name))):
                 raise InboxRejected("Unsafe or incomplete inbox listing")
             if item.is_directory:
