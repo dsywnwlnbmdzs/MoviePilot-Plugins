@@ -149,6 +149,42 @@ def offline_clear(snapshot):
                     for task in snapshot["tasks"]))
 
 
+
+def cleanup_empty_parents(reader, mutation, parent, inbox, current, *, max_depth=16):
+    """Remove only confirmed-empty descendants, never the configured inbox root."""
+    removed = []
+    directory = PurePosixPath(parent)
+    root = PurePosixPath(inbox)
+    if not directory.is_relative_to(root) or directory == root:
+        return removed
+    depth = 0
+    while directory != root and depth < max_depth:
+        depth += 1
+        if not current():
+            break
+        directory_id, children = entries(reader, directory)
+        if directory_id is None:
+            directory = directory.parent
+            continue
+        if children:
+            break
+        if not current():
+            break
+        try:
+            deleted = mutation.delete_file(directory_id)
+        except Exception:
+            break
+        if not deleted:
+            break
+        reader.refresh_directories()
+        remaining_id, remaining = entries(reader, directory)
+        if remaining_id is not None or remaining:
+            break
+        removed.append(str(directory))
+        directory = directory.parent
+    return removed
+
+
 def move_verified(reader, mutation, candidate, inbox, media, target_dir, target_name, current):
     """Move one exact cloud identity; never delete or overwrite a named target."""
     target_dir = root_path(str(target_dir))
