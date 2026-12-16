@@ -77,8 +77,8 @@ class ScanProgress:
 # Keep the UI tail bounded, but archive every emitted event separately.
 LOG_RETENTION_SECONDS = 30 * 86400
 LOG_PAGE_SIZE = 300
-_LOG_ID = re.compile(r"([0-9]{10})-(normal|preview|apply|inbox)-[0-9a-f]{32}")
-_MODES = {"scan": {"normal"}, "naming": {"preview", "apply"}, "inbox": {"inbox"}}
+_LOG_ID = re.compile(r"([0-9]{10})-(normal|preview|apply|inbox|rename|delete)-[0-9a-f]{32}")
+_MODES = {"scan": {"normal", "rename", "delete"}, "naming": {"preview", "apply"}, "inbox": {"inbox"}}
 
 
 def _log_dir(data_path):
@@ -125,7 +125,7 @@ class ScanLog:
             now = time() if now is None else now
             root = _log_dir(data_path)
             root.mkdir(mode=0o700, parents=True, exist_ok=True)
-            if root.is_symlink() or mode not in {"normal", "preview", "apply", "inbox"}:
+            if root.is_symlink() or not any(mode in modes for modes in _MODES.values()):
                 raise OSError("invalid archive directory or mode")
             _prune_logs(root, now)
             name = f"{int(now):010d}-{mode}-{uuid4().hex}"
@@ -159,6 +159,26 @@ class ScanLog:
         return {"log_id": self.id, "log_error": self.error}
 
 
+def _archive_mode(path, mode):
+    """1.7.21 把文件管理任务存为 normal，只按首行识别，不修改文件。"""
+    if mode != "normal":
+        return mode
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return mode
+            first = json.loads(stream.readline(1024))
+        if isinstance(first, dict):
+            if first.get("text") == "MP 文件管理 · 改名":
+                return "rename"
+            if first.get("text") == "MP 文件管理 · 删除":
+                return "delete"
+    except (OSError, ValueError, RecursionError):
+        pass
+    return mode
+
+
 def log_history(data_path, scope, now=None):
     if scope not in _MODES:
         raise ValueError("invalid log scope")
@@ -167,7 +187,7 @@ def log_history(data_path, scope, now=None):
     if root.is_symlink():
         raise ValueError("invalid archive directory")
     records = [
-        {"id": path.stem, "mode": match.group(2), "started_at": int(match.group(1)),
+        {"id": path.stem, "mode": _archive_mode(path, match.group(2)), "started_at": int(match.group(1)),
          "updated_at": info.st_mtime}
         for path, match, info in _safe_entries(root)
         if match.group(2) in _MODES[scope] and info.st_mtime >= now - LOG_RETENTION_SECONDS

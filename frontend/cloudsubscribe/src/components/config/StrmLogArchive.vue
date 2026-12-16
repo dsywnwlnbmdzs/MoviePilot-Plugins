@@ -40,7 +40,7 @@ const props = defineProps({
 const open = ref(false), busy = ref(false), downloading = ref(false), error = ref("")
 const records = ref([]), selected = ref(""), events = ref([]), more = ref(false)
 const cursor = ref(0), nextCursor = ref(0), previous = ref([])
-const modes = { normal: "全盘扫描", preview: "整理预览", apply: "执行整理", inbox: "转存目录整理" }
+const modes = { rename: "文件管理改名", delete: "文件管理删除", normal: "全盘扫描", preview: "整理预览", apply: "执行整理", inbox: "转存目录整理" }
 const actions = {
   found: "读取", created: "新增", unchanged: "保留", updated: "更新", moved: "已迁移",
   deferred: "待处理", recognizing: "分析命名", ai_named: "AI 命名", normalized: "规范命名",

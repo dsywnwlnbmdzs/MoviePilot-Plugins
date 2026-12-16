@@ -50,7 +50,7 @@ class FileManagerTest(unittest.TestCase):
         provider = NS(key="115", playback_binding=self.api.binding(key, "115", "42"),
                       require=lambda cap: self.reader if cap == self.api.CloudDriveCapability.DIRECTORY_READ
                       else reference)
-        self.owner = NS(_applied_config=self.config, _enabled=True, _stop_event=threading.Event(),
+        self.owner = NS(save_data=Mock(), _applied_config=self.config, _enabled=True, _stop_event=threading.Event(),
                         _scoped_strm_key=key, _strm_proxy_server=NS(running=True),
                         _scoped_scan_lock=threading.Lock(), _cloud_drive_registry={"115": provider},
                         get_data_path=lambda: self.root,
@@ -82,6 +82,36 @@ class FileManagerTest(unittest.TestCase):
         with sqlite3.connect(self.root / "strm-media-names.sqlite3") as db:
             return tuple(db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
                          for table in ("names", "cs_episode_inventory", "cs_episode_alias"))
+
+    def test_operation_log_is_current_archived_and_translated(self):
+        logs = importlib.import_module(PKG + ".utils.scan_lifecycle")
+        self.seed()
+        self.items[0].name = "八仙.2026.2160p.mkv"
+        self.send(self.event(self.folder + "/新.S01E01.mkv", name=self.items[0].name))
+        status = self.owner._scoped_scan_runtime
+        self.owner.save_data.assert_called_with("scoped_strm_last_scan", status)
+        self.assertEqual(status["mode"], "rename")
+        self.assertEqual(status["status"], "complete")
+        page = logs.log_page(self.root, "scan", status["log_id"])
+        self.assertEqual(page["events"], list(status["events"]))
+        for label in ("八仙.2026.2160p.strm", "媒体名称索引已更新", "集数索引已更新", "已请求刷新"):
+            self.assertIn(label, str(page))
+        self.assertNotIn("requested", str(page))
+        self.assertIn("STRM 改名或更新 1", str(self.api.logger.info.call_args_list))
+        old = logs.ScanLog(self.root, "normal")
+        old.append({"text": "MP 文件管理 · 改名"})
+        old.close()
+        self.assertEqual({row["mode"] for row in logs.log_history(self.root, "scan")}, {"rename"})
+        self.assertEqual(logs.log_history(self.root, "naming"), [])
+
+    def test_failed_lookup_and_account_mismatch_are_visible(self):
+        change = self.event(self.folder + "/旧.mkv", fid="404", name="新.mkv")
+        self.send(change)
+        self.assertEqual(self.owner._scoped_scan_runtime["status"], "failed")
+        self.api.storage_account.return_value = "77"
+        self.send(change)
+        self.assertEqual(self.owner._scoped_scan_runtime["status"], "partial")
+        self.assertIn("账号不一致", str(self.owner._scoped_scan_runtime))
 
     def test_outside_disabled_and_root_do_not_touch_cloud_or_disk(self):
         for path in ("/媒体", "/媒体2/1.mkv", "/媒体/../其他/1.mkv", "/下载/1.mkv", "/媒体/1.nfo"):
@@ -160,6 +190,9 @@ class FileManagerTest(unittest.TestCase):
         self.assertTrue(self.local.parent.is_dir())
         self.api.refresh_scanned_emby.assert_called_once()
         self.assertEqual(self.counts(), (0, 0, 0))
+        status = self.owner._scoped_scan_runtime
+        self.assertEqual(status["mode"], "delete")
+        self.assertIn("各移除 2 条", str(status["events"]))
 
     def test_ambiguous_or_unconfirmed_delete_never_unlinks(self):
         self.seed()

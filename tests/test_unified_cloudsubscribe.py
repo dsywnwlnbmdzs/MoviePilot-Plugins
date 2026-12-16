@@ -22,7 +22,7 @@ class UnifiedContracts(unittest.TestCase):
         match = re.search(r'^\s*plugin_version\s*=\s*"([^"]+)"', source, re.M)
         self.assertIsNotNone(match)
         self.assertEqual(match.group(1), expected)
-        self.assertEqual(expected, "1.7.21")
+        self.assertEqual(expected, "1.7.22")
 
     @unittest.skipUnless(sys.version_info >= (3, 14), "full syntax check runs inside Python 3.14 candidate")
     def test_runtime_python_syntax(self):

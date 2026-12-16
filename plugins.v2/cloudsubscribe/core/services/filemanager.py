@@ -4,7 +4,7 @@ from __future__ import annotations
 import copy
 from secrets import token_hex
 from threading import Lock
-from time import monotonic
+from time import monotonic, time
 
 from app.log import logger
 
@@ -65,7 +65,7 @@ def _run(owner, data, config, stop, extensions, target, before):
             if sync_lock.acquire(timeout=0.5):
                 try:
                     with owner._scoped_scan_lock:
-                        _process(owner, data, config, stop, extensions, target, False)
+                        _logged(owner, data, config, stop, extensions, target)
                 finally:
                     sync_lock.release()
                 return
@@ -74,7 +74,37 @@ def _run(owner, data, config, stop, extensions, target, before):
                        f"({type(error).__name__})")
 
 
-def _process(owner, data, config, stop, extensions, target, before):
+def _logged(owner, data, config, stop, extensions, target):
+    """在扫描锁内发布最新任务，失败和跳过也有可追溯的结果。"""
+    started = time()
+    mode = "delete" if target else "rename"
+    title = "文件管理删除" if target else "文件管理改名"
+    archive = ScanLog(owner.get_data_path(), mode)
+    progress = ScanProgress(archive=archive)
+    progress.emit(0, title + " · 115", force=True)
+    snapshot = dict(mode=mode, started_at=started, status="running", drives={},
+                    events=progress.events, **archive.status())
+    owner._scoped_scan_runtime = snapshot
+    try:
+        status, summary = _process(owner, data, config, stop, extensions, target, False, progress) or (
+            "partial", "任务中止或没有匹配的媒体")
+    except Exception as error:
+        status, summary = "failed", f"同步未完成，请复核账号、目录和索引（{type(error).__name__}）"
+    progress.emit(100, summary, force=True)
+    archive.close()
+    finished = time()
+    public = dict(snapshot, status=status, finished_at=finished, elapsed_ms=int((finished-started)*1000),
+                  events=progress.events, dropped=progress.dropped, **archive.status())
+    owner._scoped_scan_runtime = public
+    log = logger.info if status == "complete" else logger.warning
+    log(f"【文件管理联动】{title} · 115 · {summary}")
+    try:
+        owner.save_data("scoped_strm_last_scan", public)
+    except Exception as error:
+        logger.warning(f"【文件管理联动】保存状态失败 {type(error).__name__}")
+
+
+def _process(owner, data, config, stop, extensions, target, before, progress=None):
     registry, key = owner._cloud_drive_registry, owner._scoped_strm_key
     provider = registry.get("115")
     tag = provider.playback_binding
@@ -96,12 +126,11 @@ def _process(owner, data, config, stop, extensions, target, before):
             entry = owner.__dict__.get("_filemanager_pending", {}).pop(ticket, None)
         if (not entry or entry[0] < monotonic() or entry[1] is not config
                 or entry[2:5] != (tag, data["storage"], target)):
-            logger.warning("【文件管理联动】删除前未确认身份或配置已变更，保留本地 STRM")
-            return
+            return "partial", "删除前未确认身份或配置已变更，保留本地 STRM"
         identities = entry[5]
     if binding(key, "115", storage_account(data["storage"])) != tag:
         logger.warning("【文件管理联动】MP 与插件的 115 账号不一致，已跳过")
-        return
+        return "partial", "115 账号不一致，已跳过"
     reader = provider.require(CloudDriveCapability.DIRECTORY_READ)
     reference = provider.require(CloudDriveCapability.PLAYBACK_REFERENCE)
     if before:
@@ -119,8 +148,7 @@ def _process(owner, data, config, stop, extensions, target, before):
         data["observations"]["CloudSubscribe"] = ticket
         return
     if target and (not identities or not confirm_deleted(reader, target)):
-        logger.info("【文件管理联动】无匹配媒体或删除结果无法确认，保留本地 STRM")
-        return
+        return "partial", "无匹配媒体或删除结果无法确认，保留本地 STRM"
     root, cloud = config.get("local_resource_path"), config["p115_media_path"]
     origin = playback_origin(config.get("strm_base_url"), int(config.get("strm_proxy_port") or 9527))
     route = StrmGenerator.proxy_route_segment(config.get("strm_proxy_route", ""))
@@ -128,30 +156,23 @@ def _process(owner, data, config, stop, extensions, target, before):
         return
     directory = owner.get_data_path()
     inventory = episode_inventory(directory, root, provider, key, route, cloud, create=True, extensions=extensions)
-    archive = ScanLog(directory, "normal")
-    progress = ScanProgress(archive=archive)
-    progress.emit(0, "MP 文件管理 · " + ("删除" if target else "改名"), force=True)
-
     def refresh(changed):
         state = refresh_scanned_emby(owner, changed)
-        logger.info(f"【文件管理联动】Emby 刷新结果 {state}")
-        return state
+        message = {"requested": "已请求刷新", "disabled": "未启用刷新", "unchanged": "无需刷新",
+                   "not_configured": "未配置服务器", "retry_pending": "请求失败，等待重试"}.get(state, "状态未知")
+        logger.info(f"【文件管理联动】Emby {message}")
+        return message
 
-    try:
-        common = dict(inventory=inventory, current=current, origin=origin, progress=progress,
-                      refresh=refresh, cleanup=config.get("scoped_strm_cleanup_enabled") is True)
-        if target:
-            removed, skipped = remove_confirmed(identities=identities, **common)
-            summary = f"本地 STRM 删除 {removed}，跳过 {skipped}"
-        else:
-            result = reconcile(event=data, cloud=cloud, extensions=extensions, root=root,
-                               provider=provider, reader=reader, reference=reference, key=key, route=route,
-                               save_names=lambda names: save_names(directory, names), **common)
-            if result is None:
-                return
-            summary = (f"STRM 改名或更新 {result.updated}，新增 {result.created}，"
-                       f"保留 {result.unchanged}，冲突 {result.conflicts}，无效 {result.invalid}")
-        logger.info(f"【文件管理联动】{summary}")
-        progress.emit(100, summary, force=True)
-    finally:
-        archive.close()
+    common = dict(inventory=inventory, current=current, origin=origin, progress=progress,
+                  refresh=refresh, cleanup=config.get("scoped_strm_cleanup_enabled") is True)
+    if target:
+        removed, skipped = remove_confirmed(identities=identities, **common)
+        return ("partial" if skipped else "complete"), f"本地 STRM 删除 {removed}，跳过 {skipped}"
+    result = reconcile(event=data, cloud=cloud, extensions=extensions, root=root,
+                       provider=provider, reader=reader, reference=reference, key=key, route=route,
+                       save_names=lambda names: save_names(directory, names), **common)
+    if result is None:
+        return None
+    summary = (f"STRM 改名或更新 {result.updated}，新增 {result.created}，"
+               f"保留 {result.unchanged}，冲突 {result.conflicts}，无效 {result.invalid}")
+    return ("partial" if result.conflicts or result.invalid else "complete"), summary
