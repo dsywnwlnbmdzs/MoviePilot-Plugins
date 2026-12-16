@@ -72,6 +72,18 @@ class UnifiedContracts(unittest.TestCase):
         self.assertIn("openPromptDialog(field)", section)
         self.assertIn('props.config[field.key] = String(promptDraft.value || "").trim()', section)
 
+    def test_inbox_log_polling_is_read_only_and_live(self):
+        hook = (ROOT / "frontend/cloudsubscribe/src/composables/useStrmScan.js").read_text(encoding="utf-8")
+        panel = (ROOT / "frontend/cloudsubscribe/src/components/config/StrmScanPanel.vue").read_text(encoding="utf-8")
+        api = (ROOT / "frontend/cloudsubscribe/src/api/config.js").read_text(encoding="utf-8")
+        self.assertIn("function monitorInbox()", hook)
+        self.assertIn("setInterval(poll, 2000)", hook)
+        self.assertIn("read(statusAction)", hook)
+        self.assertIn("action === statusAction", hook)
+        self.assertIn('request("inbox_status")', panel)
+        self.assertIn('client.get("inbox/status"', api)
+        monitor = hook.split("function monitorInbox()", 1)[1].split("function start(action)", 1)[0]
+        self.assertNotIn("read(task)", monitor)
     def test_naming_preview_never_enables_cleanup(self):
         source = (PLUGIN / "__init__.py").read_text(encoding="utf-8")
         self.assertIn('cleanup = naming_mode == "normal" and config.get("scoped_strm_cleanup_enabled") is True', source)
