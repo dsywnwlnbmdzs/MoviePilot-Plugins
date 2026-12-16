@@ -173,7 +173,7 @@ def run_inbox(owner):
     completed_targets = set()
     recognizer = Recognizer(owner.chain) if config.get("strm_smart_naming_enabled") is True else None
     try:
-        namer = InboxNamer(config.get("auto_inbox_ai_prompt")) if config.get("auto_inbox_ai_naming") is True else None
+        namer = InboxNamer(config.get("auto_inbox_ai_prompt"))
         scan_locked = owner._scoped_scan_lock.acquire(blocking=False)
         if not scan_locked:
             return {"status": "busy"}

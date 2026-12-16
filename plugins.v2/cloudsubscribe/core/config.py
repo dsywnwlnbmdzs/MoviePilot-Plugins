@@ -152,7 +152,7 @@ class UIConfig:
             "cloud_drive": "115",
             "organize_after_transfer": True,
             "auto_inbox_enabled": False,
-            "auto_inbox_ai_naming": False,
+            "auto_inbox_ai_naming": True,
             "auto_inbox_ai_prompt": DEFAULT_INBOX_PROMPT,
             "auto_inbox_interval_minutes": 5,
             "organize_subtitles": True,
@@ -417,7 +417,7 @@ class UIConfig:
         validate_cloud_routing(target)
         from ..utils.scoped_inbox import inbox_interval
         target["auto_inbox_interval_minutes"] = inbox_interval(target.get("auto_inbox_interval_minutes"))
-        target["auto_inbox_ai_naming"] = target.get("auto_inbox_ai_naming") is True
+        target["auto_inbox_ai_naming"] = True  # AI naming is part of inbox organization, not an optional mode
         target["auto_inbox_ai_prompt"] = normalize_inbox_prompt(target.get("auto_inbox_ai_prompt"))
         from ..utils.subscription_schedule import cooldown_hours
         target["subscribe_cooldown_hours"] = cooldown_hours(target.get("subscribe_cooldown_hours", 3))

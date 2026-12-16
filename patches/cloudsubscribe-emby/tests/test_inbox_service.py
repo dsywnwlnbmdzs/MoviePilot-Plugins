@@ -7,6 +7,7 @@ from threading import Event, Lock, RLock
 from types import ModuleType, SimpleNamespace as NS
 import sys
 import pytest
+from isolated_package import load_module, ROOT
 from test_scoped_inbox import File, Reader, Mutation, _module as scoped_inbox
 
 
@@ -41,15 +42,25 @@ def fixture(monkeypatch,tmp_path):
     module(monkeypatch,'fixture.core.cloud',CloudDriveCapability=Cap)
     info=NS(tmdb_id=123,type=MediaType.TV,title='Show',original_title='Show',year='2024',number_of_seasons=1)
     module(monkeypatch,'fixture.core.media',recognize_media=lambda *a,**kw:info,tmdb_id_of=lambda x:getattr(x,'tmdb_id',None))
-    module(monkeypatch,'fixture.core.api.media_view',save_names=lambda *a:None)
+    module(monkeypatch,'fixture.core.api.media_view',save_names=lambda *a:None,
+           episode_inventory=lambda *a,**kw:NS(save=lambda rows:None))
     monkeypatch.setitem(sys.modules,'fixture.utils.scoped_inbox',scoped_inbox)
-    module(monkeypatch,'fixture.utils.account_strm',DRIVE_NAMES={'115':'Drive-115','quark':'Drive-Quark'},account_root=lambda r,d,b:r/('Drive-115' if d=='115' else 'Drive-Quark'),enabled=lambda:True,sign_path=lambda k,r,d,b,f:f'/{r}/{d}/{b}/{f}',validate_origin=lambda base,port:base)
+    module(monkeypatch,'fixture.utils.account_strm',DRIVE_NAMES={'115':'Drive-115','quark':'Drive-Quark'},account_root=lambda r,d,b:r/('Drive-115' if d=='115' else 'Drive-Quark'),enabled=lambda:True,sign_path=lambda k,r,d,b,f,**kw:f'/{r}/{d}/{b}/{f}',playback_origin=lambda base,port:base)
     module(monkeypatch,'fixture.utils.strm',StrmGenerator=NS(with_port=lambda base,port:base,proxy_route_segment=lambda route:route))
-    def write(root,parts,name,value):
-        target=root.joinpath(*parts,name)
-        target.parent.mkdir(parents=True,exist_ok=True); target.write_text(value)
-        return 'created'
-    module(monkeypatch,'fixture.utils.scoped_scan',write_new=write)
+    sys.modules['fixture.core.services'].__path__ = [str(ROOT / 'core/services')]
+    module(monkeypatch, 'fixture.core.services.strm_naming', Recognizer=None,
+           english_title=lambda info:info.original_title)
+    for name in ('bt_naming', 'scan_lifecycle', 'cloud_routing'):
+        monkeypatch.setitem(sys.modules, 'fixture.utils.' + name, load_module('utils.' + name))
+    smart = load_module('utils.smart_strm')
+    def write(root, provider, key, route, relative, item, value, **kwargs):
+        assert kwargs['preserve_source_name']
+        target = root / ('Drive-' + provider.key.capitalize()) / Path(*relative) / smart.output_name(item.name)
+        target.parent.mkdir(parents=True,exist_ok=True)
+        target.write_text(value)
+        return target, 'created'
+    module(monkeypatch,'fixture.utils.smart_strm',write_managed=write,
+           output_name=smart.output_name, MediaName=smart.MediaName)
     spec=importlib.util.spec_from_file_location('fixture.core.services.inbox',Path(__file__).resolve().parents[3] / 'plugins.v2/cloudsubscribe/core/services/inbox.py')
     service=importlib.util.module_from_spec(spec);spec.loader.exec_module(service)
     readers={d:Reader() for d in ('115','quark')}
@@ -74,8 +85,8 @@ def test_both_drives_and_native_notifier(fixture,tmp_path):
     result=s.run_inbox(o)
     assert result['drives']['115']['moved']==result['drives']['quark']['moved']==1
     assert result['emby_refresh']=='targeted_notification_queued'
-    assert (tmp_path/'Drive-115/TV/Show - S01E01.strm').exists()
-    assert (tmp_path/'Drive-Quark/TV/Show - S01E01.strm').exists()
+    assert (tmp_path/'Drive-115/TV/Show.2024.S01E01.strm').exists()
+    assert (tmp_path/'Drive-Quark/TV/Show.2024.S01E01.strm').exists()
     assert len(notices)==2 and len(updates)==1
     now[0]+=301
     assert s.run_inbox(o)['drives']['115']['moved']==0
@@ -110,3 +121,41 @@ def test_public_or_credential_url_rejected(fixture,monkeypatch):
     assert not s.request_emby_refresh('http://203.0.113.1:8096','fixture')
     assert not s.request_emby_refresh('http://emby:8096?api_key=x','fixture')
     assert not s.request_emby_refresh('http://name:pass@emby:8096','fixture')
+
+
+def test_ai_failure_keeps_both_sources_even_with_legacy_toggle(fixture,monkeypatch,tmp_path):
+    service,owner,readers,mutations,notices,updates,now=fixture
+    owner._applied_config.update(auto_inbox_ai_naming=False, auto_inbox_ai_prompt='自定义规则')
+    calls=[]
+    def unavailable(source,tags,notes,prompt):
+        calls.append(prompt)
+        raise TimeoutError
+    monkeypatch.setattr(service.InboxNamer, '_request', staticmethod(unavailable))
+    for reader in readers.values():
+        reader.files['/in'][0].name='Show.S01E01.2160p.mkv'
+    service.run_inbox(owner)
+    now[0]+=301
+    result=service.run_inbox(owner)
+    assert calls == ['自定义规则']
+    for drive in readers:
+        assert result['drives'][drive]['ai_deferred'] == 1
+        assert not mutations[drive].calls
+        assert readers[drive].files['/in'][0].name == 'Show.S01E01.2160p.mkv'
+    assert not notices and not updates and not list(tmp_path.rglob('*.strm'))
+
+
+def test_ai_success_preserves_episode_and_strm_name(fixture,monkeypatch,tmp_path):
+    service,owner,readers,mutations,notices,updates,now=fixture
+    def select(source,tags,notes,prompt):
+        return {'tags':['2160p','HEVC'], 'notes':[]}
+    monkeypatch.setattr(service.InboxNamer, '_request', staticmethod(select))
+    for reader in readers.values():
+        reader.files['/in'][0].name='Show.S01E01.2160p.HEVC.mkv'
+    service.run_inbox(owner)
+    now[0]+=301
+    result=service.run_inbox(owner)
+    for drive in readers:
+        assert result['drives'][drive]['ai_named'] == 1
+        name='Show.2024.S01E01.2160p.HEVC'
+        assert mutations[drive].calls == [('1','/media/TV',name+'.mkv')]
+        assert (tmp_path/('Drive-'+drive.capitalize())/'TV'/(name+'.strm')).exists()

@@ -194,6 +194,59 @@
                         </template>
                       </v-text-field>
                     </div>
+                    <div v-else-if="field.type === 'prompt-dialog'" class="d-flex flex-column align-start ga-1">
+                      <v-btn
+                        color="primary"
+                        variant="tonal"
+                        prepend-icon="mdi-text-box-edit-outline"
+                        size="small"
+                        @click="openPromptDialog(field)">
+                        {{ field.buttonLabel || "查看 / 修改 Prompt" }}
+                      </v-btn>
+                      <div v-if="field.hint" class="text-caption text-medium-emphasis">
+                        {{ resolveFieldValue(field.hint, config) }}
+                      </div>
+                      <v-dialog v-model="promptDialogVisible" max-width="900" scrollable>
+                        <v-card rounded="xl">
+                          <v-card-title class="d-flex align-center ga-2 px-5 pt-4 pb-2">
+                            <v-icon icon="mdi-robot-outline" color="primary" />
+                            <span class="text-subtitle-1 font-weight-bold">AI 媒体命名 Prompt</span>
+                            <v-spacer />
+                            <v-btn icon="mdi-close" variant="text" size="small" title="关闭" @click="promptDialogVisible = false" />
+                          </v-card-title>
+                          <v-card-text class="px-5 py-3">
+                            <v-alert type="info" variant="tonal" density="compact" class="mb-3">
+                              AI 只筛选原文件名中有证据的版本、画质、编码、音轨和制作备注；影视身份、年份、季集及最终文件名由程序校验和生成。Prompt 不能授权网盘操作。
+                            </v-alert>
+                            <v-textarea
+                              v-model="promptDraft"
+                              label="命名规则 Prompt"
+                              hint="修改后点击「应用」，再点击配置页底部「保存配置」才会生效。最多 6000 字符。"
+                              persistent-hint
+                              :maxlength="6000"
+                              counter
+                              rows="18"
+                              max-rows="26"
+                              auto-grow
+                              variant="outlined"
+                              class="config-textarea--mono" />
+                          </v-card-text>
+                          <v-divider />
+                          <v-card-actions class="px-5 py-3">
+                            <v-btn
+                              variant="text"
+                              color="secondary"
+                              prepend-icon="mdi-restore"
+                              @click="restorePromptDefault">
+                              恢复推荐规则
+                            </v-btn>
+                            <v-spacer />
+                            <v-btn variant="text" @click="promptDialogVisible = false">取消</v-btn>
+                            <v-btn color="primary" variant="flat" @click="applyPromptDialog">应用</v-btn>
+                          </v-card-actions>
+                        </v-card>
+                      </v-dialog>
+                    </div>
                     <v-btn
                       v-else-if="field.type === 'test-source' && !isFieldEmbedded(group, field)"
                       color="primary"
@@ -712,6 +765,29 @@ const emit = defineEmits([
   "notify",
 ])
 const hasText = (value) => Boolean(String(value || "").trim())
+
+const promptDialogVisible = ref(false)
+const promptDialogField = ref(null)
+const promptDraft = ref("")
+
+function openPromptDialog(field) {
+  promptDialogField.value = field
+  promptDraft.value = String(props.config?.[field.key] || field.default || props.options?.inboxNamingDefaultPrompt || "")
+  promptDialogVisible.value = true
+}
+
+function restorePromptDefault() {
+  const field = promptDialogField.value
+  promptDraft.value = String(field?.default || props.options?.inboxNamingDefaultPrompt || "")
+}
+
+function applyPromptDialog() {
+  const field = promptDialogField.value
+  if (!field?.key) return
+  props.config[field.key] = String(promptDraft.value || "").trim()
+  promptDialogVisible.value = false
+  emit("notify", "AI 命名规则已应用；请保存配置后生效。")
+}
 
 const resetDialogVisible = ref(false)
 const rebuildDialogVisible = ref(false)

@@ -3,16 +3,16 @@
     <div class="d-flex align-center flex-wrap ga-2">
       <v-btn v-if="canScan" color="primary" variant="tonal" prepend-icon="mdi-refresh"
         :disabled="Boolean(busy)" @click="request(task)">
-        {{ active ? (inbox ? '正在整理…' : '正在扫描…') : (inbox ? '立即整理中转目录' : '立即扫描 STRM') }}
+        {{ active ? (inbox ? '正在整理…' : '正在扫描…') : (inbox ? '立即整理暂存目录' : '立即扫描 STRM') }}
       </v-btn>
       <v-btn v-if="!active || collapsed" color="primary" variant="text" size="small"
         :disabled="Boolean(busy) && !active" @click="active ? collapsed = false : request(task + '_status')">
-        {{ active ? '展开日志' : (inbox ? '查看整理日志' : '查看扫描日志') }}
+        {{ active ? '展开日志' : (inbox ? '整理日志' : '查看扫描日志') }}
       </v-btn>
       <StrmLogArchive :api="api" :scope="task" :current-id="state.data?.log_id" />
     </div>
     <div v-if="canScan && !state.open" class="text-caption text-medium-emphasis mt-2">
-      {{ inbox ? '按已保存的中转目录整理，须确认文件稳定后才移动。' : '扫描所有已连接网盘，按已保存的设置处理失效 STRM。' }}
+      {{ inbox ? '按已保存的网盘暂存目录整理；文件稳定确认后才会移动。' : '扫描所有已连接网盘，按已保存的设置处理失效 STRM。' }}
     </div>
     <StrmTaskLog v-if="state.open && !collapsed" :data="state.data" :active="active" :mode="task"
       :notice="state.notice" :seconds="state.seconds"
