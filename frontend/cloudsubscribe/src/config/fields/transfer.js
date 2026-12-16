@@ -78,7 +78,7 @@ export function createTransferSection(options) {
             restoreDefault: true,
             default: options.inboxNamingDefaultPrompt,
             cols: 12,
-            hint: "自动使用 MP 已配置的 AI 模型整理 BT 版本标签与制作备注；影视身份和季集由 MoviePilot 校验，识别不确定或 AI 失败时保留原文件。",
+            hint: "AI 先提取媒体身份与季集线索，再由 MoviePilot/TMDB 核验；随后整理 BT 版本标签和制作备注。无法核验或 AI 失败时保留原文件。",
             show: (config) => config.organize_after_transfer && config.auto_inbox_enabled,
           },
           {
