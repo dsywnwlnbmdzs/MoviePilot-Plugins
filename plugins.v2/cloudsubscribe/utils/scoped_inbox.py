@@ -118,7 +118,15 @@ def inbox_cron(value):
     return "0 * * * *" if interval == 60 else f"*/{interval} * * * *"
 
 
-def observe(candidates, previous, now, *, stable_seconds=300, max_gap_seconds=1800):
+STABLE_SECONDS = 300
+
+
+def retry_delay(key, retryable):
+    # Retry recognition on the next scheduled pass. Mutation failures keep the hour guard.
+    return STABLE_SECONDS if key in retryable else 3600
+
+
+def observe(candidates, previous, now, *, stable_seconds=STABLE_SECONDS, max_gap_seconds=1800, retryable=()):
     """Only unchanged files seen in two complete scans at least five minutes apart."""
     ready, state = [], {}
     for candidate in candidates:
@@ -127,8 +135,10 @@ def observe(candidates, previous, now, *, stable_seconds=300, max_gap_seconds=18
         if now - last > max_gap_seconds or now < last:
             first, attempted = now, -1e20
         state[key] = (first, now, attempted)
-        if now - first >= stable_seconds and now - attempted >= 3600:
+        cooldown = retry_delay(key, retryable)
+        if now - first >= stable_seconds and now - attempted >= cooldown:
             ready.append(candidate)
+    ready.sort(key=lambda item: state[item.fingerprint][2])
     return ready, state
 
 

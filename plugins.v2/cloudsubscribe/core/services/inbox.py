@@ -2,11 +2,11 @@
 from __future__ import annotations
 
 import ipaddress
+from math import ceil
 import re
 import time
 from urllib.parse import urlsplit
 from pathlib import Path, PurePosixPath
-from types import SimpleNamespace
 
 from app.core.metainfo import MetaInfo
 from app.db import SessionFactory
@@ -26,7 +26,8 @@ from ...utils.bt_naming import NamingRejected
 from ...utils.scan_lifecycle import InboxProgress
 from ...utils.smart_strm import MediaName
 from ...utils.scoped_inbox import (InboxRejected, discover, exact_title, move_verified,
-                                  observe, offline_clear, roots, root_path, safe_name, inbox_interval, cleanup_empty_parents)
+                                  observe, offline_clear, roots, root_path, safe_name, inbox_interval,
+                                  cleanup_empty_parents, retry_delay, STABLE_SECONDS)
 from ...utils.strm import StrmGenerator
 
 
@@ -41,40 +42,38 @@ def positive(value):
 def media_target(owner, handler, candidate, subscriptions, namer=None):
     """Recognize through MP, never invent a media identity or episode."""
     name = candidate.item.name
-    meta = MetaInfo(name)
     tmdb_match = re.search(r"(?i)(?:\{|\[)tmdb(?:id)?[-:= ]+(\d+)(?:\}|\])", name)
     explicit_id = int(tmdb_match.group(1)) if tmdb_match else None
-    episode = positive(getattr(meta, "begin_episode", None))
-    season = positive(getattr(meta, "begin_season", None))
-    media_type = MediaType.TV if episode else getattr(meta, "type", None)
-    # AI extracts the identity first; MP/TMDB is called once as the mandatory verifier.
-    info = None
-    if namer:
-        identity = namer.identify(name)
-        ai_type = MediaType.TV if identity["media_type"] in {"tv", "anime"} else MediaType.MOVIE
-        ai_season, ai_episode = identity["season"], identity["episode"]
-        if ai_type == MediaType.TV and (ai_season is None or ai_episode is None):
-            raise NamingRejected("ai_episode_unverified")
-        if ai_type == MediaType.MOVIE and (ai_season is not None or ai_episode is not None):
-            raise NamingRejected("ai_movie_has_episode")
-        ai_meta = SimpleNamespace(name=identity["title"], cn_name=identity["title"],
-            en_name=identity["original_title"], year=identity["year"],
-            begin_season=ai_season, end_season=ai_season,
-            begin_episode=ai_episode, end_episode=ai_episode)
-        info = recognize_media(owner.chain, meta=ai_meta, mtype=ai_type, cache=True)
-        if not info or not tmdb_id_of(info) or info.type != ai_type:
-            raise NamingRejected("ai_identity_tmdb_unverified")
-        canonical_titles = {str(getattr(info, key, "") or "").strip().casefold()
-                            for key in ("title", "original_title", "en_title")}
-        supplied_titles = {identity["title"].strip().casefold(),
-                           identity["original_title"].strip().casefold()}
-        if not canonical_titles.intersection(supplied_titles):
-            raise NamingRejected("ai_identity_title_mismatch")
-        if str(getattr(info, "year", "") or "") != identity["year"]:
-            raise NamingRejected("ai_identity_year_mismatch")
-        meta, episode, season, media_type = ai_meta, ai_episode, ai_season, ai_type
-    if not info or not tmdb_id_of(info) or info.type not in (MediaType.TV, MediaType.MOVIE):
+    if namer is None:
         return None
+    identity = namer.identify(name)
+    ai_type = MediaType.TV if identity["media_type"] in {"tv", "anime"} else MediaType.MOVIE
+    ai_season, ai_episode = identity["season"], identity["episode"]
+    if ai_type == MediaType.TV and (ai_season is None or ai_episode is None):
+        raise NamingRejected("ai_episode_unverified")
+    if ai_type == MediaType.MOVIE and (ai_season is not None or ai_episode is not None):
+        raise NamingRejected("ai_movie_has_episode")
+    # MP v3 reads and updates the native source/ID pair during recognition.
+    # Parse only the extracted title so numeric release prefixes cannot supply episodes.
+    ai_meta = MetaInfo(identity["title"])
+    ai_meta.type = ai_type
+    ai_meta.cn_name = identity["title"]
+    ai_meta.en_name = identity["original_title"]
+    ai_meta.year = identity["year"]
+    ai_meta.begin_season = ai_meta.end_season = ai_season
+    ai_meta.begin_episode = ai_meta.end_episode = ai_episode
+    info = recognize_media(owner.chain, meta=ai_meta, mtype=ai_type, cache=True)
+    if not info or not tmdb_id_of(info) or info.type != ai_type:
+        raise NamingRejected("ai_identity_tmdb_unverified")
+    canonical_titles = {str(getattr(info, key, "") or "").strip().casefold()
+                        for key in ("title", "original_title", "en_title")}
+    supplied_titles = {identity["title"].strip().casefold(),
+                       identity["original_title"].strip().casefold()}
+    if not canonical_titles.intersection(supplied_titles):
+        raise NamingRejected("ai_identity_title_mismatch")
+    if str(getattr(info, "year", "") or "") != identity["year"]:
+        raise NamingRejected("ai_identity_year_mismatch")
+    meta, episode, season = ai_meta, ai_episode, ai_season
     if explicit_id and tmdb_id_of(info) != explicit_id:
         return None
     names = [getattr(info, key, None) for key in ("title", "original_title", "en_title")]
@@ -275,33 +274,53 @@ def run_inbox(owner):
                 scope = (provider.playback_binding, str(inbox), str(media))
                 old = observations.get(drive)
                 interval = inbox_interval(config.get("auto_inbox_interval_minutes"))
-                ready, observed = observe(candidates, old[1] if old and old[0] == scope else {}, now,
+                if not old or len(old) != 3 or old[0] != scope:
+                    old = (scope, {}, set())
+                retryable = old[2]
+                ready, observed = observe(candidates, old[1], now, retryable=retryable,
                                           max_gap_seconds=max(1800, interval * 120 + 60))
-                observations[drive] = (scope, observed)
-                stats["stable"] = len(ready)
+                retryable.intersection_update(observed)
+                observations[drive] = (scope, observed, retryable)
                 ready_keys = {c.fingerprint for c in ready[:20]}
-                stats["waiting_stable"] = max(0, len(candidates) - len(ready_keys))
+                stats["queued"] = len(ready) - len(ready_keys)
+                stats["cooldown"] = 0
+                stats["stable"] = sum(now - first >= STABLE_SECONDS for first, _, _ in observed.values())
+                stats["waiting_stable"] = len(candidates) - stats["stable"]
                 def source_parts(candidate):
                     return (DRIVE_NAMES[drive], "转存目录", *candidate.parent.relative_to(inbox).parts,
                             candidate.item.name)
                 for candidate in candidates:
                     progress.file("found", source_parts(candidate))
                     if candidate.fingerprint not in ready_keys:
-                        progress.file("waiting_stable", source_parts(candidate), reason="waiting_stable_or_cooldown")
+                        fp = candidate.fingerprint
+                        first, _, attempted = observed[fp]
+                        delay = retry_delay(fp, retryable)
+                        if now - first < STABLE_SECONDS:
+                            reason = "等待文件稳定，需两次扫描间隔至少 5 分钟"
+                        elif now - attempted < delay:
+                            stats["cooldown"] += 1
+                            reason = f"等待重试，约 {ceil(delay - (now - attempted))} 秒后可重试"
+                        else:
+                            reason = "本轮已达 20 个文件上限，排队等候下轮"
+                        progress.file("waiting_stable", source_parts(candidate), reason=reason)
                 # Cap work per provider per run; defer the remaining stable files to the next pass.
-                for candidate in ready[:20]:
+                for index, candidate in enumerate(ready[:20]):
                     source = source_parts(candidate)
                     fp = candidate.fingerprint
                     first, last, _ = observed[fp]
-                    observed[fp] = (first, last, now)
                     try:
                         if not current():
+                            stats["queued"] += len(ready_keys) - index
                             break
+                        observed[fp] = (first, last, now)
+                        retryable.add(fp)
+                        progress.file("recognizing", source)
                         identified = media_target(owner, handler, candidate, subscriptions, namer)
                         if not identified:
                             stats["unrecognized"] += 1
-                            progress.file("deferred", source, reason="mp_identity_unmatched")
+                            progress.file("deferred", source, reason="媒体身份或订阅未匹配，下轮重试")
                             continue
+                        retryable.discard(fp)
                         info, target, matched, season, episode = identified
                         from ...utils.cloud_routing import settings as cloud_route_settings
                         drive_routing = cloud_route_settings(config.get, drive)
@@ -314,15 +333,8 @@ def run_inbox(owner):
                         target_dir = root_path(target_dir)
                         selected_recognizer = recognizer
                         if namer is not None:
-                            progress.file("recognizing", source)
-                            try:
-                                team = str(getattr(MetaInfo(candidate.item.name), "resource_team", "") or "")
-                                target_name, decision = namer.name(candidate.item.name, info, season, episode, team)
-                            except NamingRejected as error:
-                                stats["ai_deferred"] += 1
-                                stats["review"] += 1
-                                progress.file("deferred", source, reason=str(error))
-                                continue
+                            team = str(getattr(MetaInfo(candidate.item.name), "resource_team", "") or "")
+                            target_name, decision = namer.name(candidate.item.name, info, season, episode, team)
                             stats["ai_named"] += int(decision == "ai_named")
                             genre = getattr(info, "genre_ids", None) or ()
                             known = MediaName(str(info.title), english_title(info), str(info.year),
@@ -344,6 +356,7 @@ def run_inbox(owner):
                         with manager._registration_lock:
                             if handler.get_pending_finalize_tasks() or (owner._cross_transfer_manager and
                                                                         owner._cross_transfer_manager.list(active_only=True)):
+                                stats["queued"] += len(ready_keys) - index
                                 break
                             moved = move_verified(reader, mutation, candidate, inbox, media,
                                                  target_dir, target_name, current)
@@ -407,12 +420,28 @@ def run_inbox(owner):
                                 owner._subscribe_handler.check_and_finish_subscribe(
                                     matched, info, [episode or 1])
                                 completed_targets.add(completion)
+                    except NamingRejected as error:
+                        retryable.add(fp)
+                        stats["review"] += 1
+                        stats["ai_deferred"] += 1
+                        reason = {
+                            "ai_identity_tmdb_unverified": "TMDB 未确认影片身份或类型",
+                            "ai_identity_year_mismatch": "TMDB 年份不一致",
+                            "ai_identity_title_mismatch": "TMDB 片名不一致",
+                            "ai_identity_unavailable": "AI 身份提取失败",
+                            "ai_unavailable": "AI 服务暂不可用",
+                        }.get(str(error), str(error))
+                        progress.file("deferred", source, reason=reason + "，下轮重试")
                     except Exception as error:
                         stats["review"] += 1
                         progress.file("deferred", source, reason=type(error).__name__)
                         logger.warning(f"Inbox item deferred: {drive} ({type(error).__name__})")
-                stats["status"] = "review" if stats["review"] or stats["unrecognized"] else "complete"
-                progress.message(f"{drive}：整理结束，待处理 {stats['waiting_stable']}，移库 {stats['moved']}，清理空目录 {stats['empty_dirs_removed']}，待检查 {stats['review'] + stats['unrecognized']}")
+                review = stats["review"] + stats["unrecognized"]
+                waiting = stats["waiting_stable"] + stats["cooldown"] + stats["queued"]
+                stats["status"] = "review" if review else "partial" if waiting else "complete"
+                progress.message(f"{drive}：整理结束，等待稳定 {stats['waiting_stable']}，冷却 {stats['cooldown']}，"
+                                 f"排队 {stats['queued']}，移库 {stats['moved']}，"
+                                 f"清理空目录 {stats['empty_dirs_removed']}，待检查 {review}")
             except Exception as error:
                 observations.pop(drive, None)
                 stats["status"] = "review"
@@ -423,7 +452,7 @@ def run_inbox(owner):
             refresh = "targeted_notification_queued"
         progress.message("Emby 通知：" + refresh)
         logger.info(f"Inbox scan summary: {counts}; refresh={refresh}")
-        status = "partial" if any(v.get("status") == "review" for v in counts.values()) else "complete"
+        status = "partial" if any(v.get("status") not in {"complete", "not_connected"} for v in counts.values()) else "complete"
         return progress.finish({"status": status, "drives": counts, "emby_refresh": refresh})
     except Exception as error:
         logger.warning(f"Inbox scan failed: {type(error).__name__}")
