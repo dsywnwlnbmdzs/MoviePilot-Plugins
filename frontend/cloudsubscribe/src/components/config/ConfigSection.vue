@@ -216,7 +216,7 @@
                           </v-card-title>
                           <v-card-text class="px-5 py-3">
                             <v-alert type="info" variant="tonal" density="compact" class="mb-3">
-                              AI 只筛选原文件名中有证据的版本、画质、编码、音轨和制作备注；影视身份、年份、季集及最终文件名由程序校验和生成。Prompt 不能授权网盘操作。
+                              AI 负责提取媒体身份、年份、季集线索及 BT 版本标签；MoviePilot/TMDB 必须核验身份后才允许移库。最终文件名由程序生成，Prompt 不能授权网盘操作。
                             </v-alert>
                             <v-textarea
                               v-model="promptDraft"
