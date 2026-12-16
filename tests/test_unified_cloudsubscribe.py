@@ -61,7 +61,12 @@ class UnifiedContracts(unittest.TestCase):
         self.assertIn('def identify(self, source)', naming)
         self.assertIn('namer.identify(name)', inbox)
         self.assertIn('media_target(owner, handler, candidate, subscriptions, namer)', inbox)
-        self.assertIn('AI is the primary identity extractor', inbox)
+        # Check actual ordering, not a comment that may be reworded.
+        identity_call = inbox.index('identity = namer.identify(name)')
+        verify_call = inbox.index('info = recognize_media(owner.chain, meta=ai_meta, mtype=ai_type, cache=True)')
+        reject_call = inbox.index('raise NamingRejected("ai_identity_tmdb_unverified")')
+        self.assertLess(identity_call, verify_call)
+        self.assertLess(verify_call, reject_call)
 
         self.assertIn('key: "auto_inbox_ai_prompt"', fields)
         self.assertNotIn('auto_inbox_ai_naming', fields)
