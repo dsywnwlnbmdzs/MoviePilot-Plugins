@@ -6,6 +6,7 @@ import re
 import time
 from urllib.parse import urlsplit
 from pathlib import Path, PurePosixPath
+from types import SimpleNamespace
 
 from app.core.metainfo import MetaInfo
 from app.db import SessionFactory
@@ -37,7 +38,7 @@ def positive(value):
         return None
 
 
-def media_target(owner, handler, candidate, subscriptions):
+def media_target(owner, handler, candidate, subscriptions, namer=None):
     """Recognize through MP, never invent a media identity or episode."""
     name = candidate.item.name
     meta = MetaInfo(name)
@@ -48,6 +49,31 @@ def media_target(owner, handler, candidate, subscriptions):
     media_type = MediaType.TV if episode else getattr(meta, "type", None)
     info = recognize_media(owner.chain, meta=meta, mtype=media_type,
                            tmdb_id=explicit_id, cache=True)
+    # MP parser fast path; AI extracts identity only when parsing fails, then MP/TMDB verifies it.
+    if (not info or not tmdb_id_of(info) or info.type not in (MediaType.TV, MediaType.MOVIE)) and namer:
+        identity = namer.identify(name)
+        ai_type = MediaType.TV if identity["media_type"] in {"tv", "anime"} else MediaType.MOVIE
+        ai_season, ai_episode = identity["season"], identity["episode"]
+        if ai_type == MediaType.TV and (ai_season is None or ai_episode is None):
+            raise NamingRejected("ai_episode_unverified")
+        if ai_type == MediaType.MOVIE and (ai_season is not None or ai_episode is not None):
+            raise NamingRejected("ai_movie_has_episode")
+        ai_meta = SimpleNamespace(name=identity["title"], cn_name=identity["title"],
+            en_name=identity["original_title"], year=identity["year"],
+            begin_season=ai_season, end_season=ai_season,
+            begin_episode=ai_episode, end_episode=ai_episode)
+        info = recognize_media(owner.chain, meta=ai_meta, mtype=ai_type, cache=True)
+        if not info or not tmdb_id_of(info) or info.type != ai_type:
+            raise NamingRejected("ai_identity_tmdb_unverified")
+        canonical_titles = {str(getattr(info, key, "") or "").strip().casefold()
+                            for key in ("title", "original_title", "en_title")}
+        supplied_titles = {identity["title"].strip().casefold(),
+                           identity["original_title"].strip().casefold()}
+        if not canonical_titles.intersection(supplied_titles):
+            raise NamingRejected("ai_identity_title_mismatch")
+        if str(getattr(info, "year", "") or "") != identity["year"]:
+            raise NamingRejected("ai_identity_year_mismatch")
+        meta, episode, season, media_type = ai_meta, ai_episode, ai_season, ai_type
     if not info or not tmdb_id_of(info) or info.type not in (MediaType.TV, MediaType.MOVIE):
         return None
     if explicit_id and tmdb_id_of(info) != explicit_id:
@@ -272,10 +298,10 @@ def run_inbox(owner):
                     try:
                         if not current():
                             break
-                        identified = media_target(owner, handler, candidate, subscriptions)
+                        identified = media_target(owner, handler, candidate, subscriptions, namer)
                         if not identified:
                             stats["unrecognized"] += 1
-                            progress.file("deferred", source, reason="unrecognized")
+                            progress.file("deferred", source, reason="mp_identity_unmatched")
                             continue
                         info, target, matched, season, episode = identified
                         from ...utils.cloud_routing import settings as cloud_route_settings
