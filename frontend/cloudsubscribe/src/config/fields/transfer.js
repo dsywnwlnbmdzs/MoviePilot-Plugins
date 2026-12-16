@@ -347,6 +347,25 @@ export function createTransferSection(options) {
             show: enabled("strm_generate_enabled"),
           },
           {
+            key: "strm_filemanager_sync_enabled",
+            label: "MP 文件管理改名、删除同步 STRM",
+            type: "switch",
+            cols: 12,
+            default: false,
+            show: () => options.scopedStrmEnabled,
+            disabled: (config) =>
+              !config.strm_filemanager_sync_enabled &&
+              (!options.filemanagerSyncSupported || !config.strm_generate_enabled || !config.strm_proxy_enabled),
+            hint: (config) => {
+              if (!options.filemanagerSyncSupported) return "请先更新支持文件管理联动的 MP 主程序。"
+              if (!config.strm_generate_enabled || !config.strm_proxy_enabled) return "需先启用 STRM 生成和播放代理。"
+              return "默认关闭。保存后仅处理 MP 文件管理中同账号 115 媒体目录内的改名和删除。改名会移动 STRM 及匹配的本地附属文件。删除会移除已核实的本地 STRM，保留字幕和图片。目录外不联动。" +
+                (config.media_server_refresh_enabled && config.media_servers?.length
+                  ? "按媒体服务器设置通知 Emby。"
+                  : "如需通知 Emby，请启用媒体服务器刷新并选择 Emby。")
+            },
+          },
+          {
             key: "strm_smart_naming_enabled",
             type: "switch",
             label: "STRM 智能命名",

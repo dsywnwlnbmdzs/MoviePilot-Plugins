@@ -56,6 +56,16 @@ class NativeOpenTests(unittest.TestCase):
     def count(self, path):
         return sum(call[1] == path for call in self.store.calls)
 
+    def test_file_manager_verifies_exact_storage_without_requesting_playback(self):
+        from unittest.mock import patch
+        with patch.object(bridge, "_native_storage", return_value=self.store) as lookup:
+            self.assertEqual(bridge.storage_account("storage-2"), "42")
+            lookup.assert_called_once_with("storage-2")
+            self.assertEqual([call[1] for call in self.store.calls], ["/open/user/info"])
+            self.store.account = "0"
+            with self.assertRaises(bridge.NativeOpenError):
+                bridge.storage_account("storage-2")
+
     def test_native_calls_and_no_credential_in_return(self):
         url, headers = self.resolve()
         self.assertEqual(headers, {"User-Agent": "Player/1"})

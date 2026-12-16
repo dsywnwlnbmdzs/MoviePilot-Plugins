@@ -1,4 +1,4 @@
-"""Reuse the host MoviePilot 115 OpenAPI authorization for playback only.
+"""Reuse the host MoviePilot 115 OpenAPI authorization for playback and account verification.
 
 No additional AppID, OAuth session, refresh-token storage or fallback account.
 The v3 native client owns token refresh, request limiting and risk cooldown.
@@ -179,3 +179,13 @@ class NativeOpenPlayback:
                 raise
             except Exception:
                 raise NativeOpenError("MP 115 OpenAPI 取链失败，请检查授权或风控状态") from None
+
+def storage_account(storage_id):
+    """用实际执行改名操作的 MP 实例确认账号，凭据只在原生驱动内使用。"""
+    storage = _native_storage(storage_id)
+    token = NativeOpenPlayback._token(storage)
+    info = NativeOpenPlayback._call(storage, token, "GET", "/open/user/info", "MoviePilot")
+    uid = str(info.get("user_id") or "") if isinstance(info, dict) else ""
+    if not uid.isascii() or not uid.isdigit() or int(uid) <= 0 or NativeOpenPlayback._token(storage) != token:
+        raise NativeOpenError("MP 115 存储身份校验失败")
+    return uid

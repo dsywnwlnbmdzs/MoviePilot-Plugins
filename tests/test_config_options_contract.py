@@ -50,6 +50,8 @@ def fixture(scoped=True, connected=True):
         "__builtins__": dict(vars(builtins), __import__=import_fixture),
         "copy": copy,
         "scoped_enabled": lambda: scoped,
+        "EventType": NS(StorageChanged=True),
+        "ChainEventType": NS(StorageDeleting=True),
         "_UI_OPTIONS_CACHE": Cache(),
         "_display_catalog": lambda: {"sources": []},
         "UIConfig": NS(
@@ -93,11 +95,17 @@ class ConfigOptionsContractTests(unittest.TestCase):
             with self.subTest(scoped=scoped):
                 owner, options, _ = fixture(scoped, connected=False)
                 self.assertIs(options(owner, scope="base")["data"]["scoped_strm_enabled"], scoped)
+                self.assertTrue(options(owner, scope="base")["data"]["filemanager_sync_supported"])
                 self.assertEqual(options(owner, scope="drive")["data"]["driver_schemas"][0]["id"], "115")
                 transfer = options(owner, scope="transfer")
                 self.assertTrue(transfer["success"])
                 self.assertEqual(transfer["data"]["transfer_cloud_drives"], [])
                 self.assertIs(transfer["data"]["strm_smart_naming_supported"], scoped)
+
+    def test_older_host_disables_filemanager_switch(self):
+        owner, options, context = fixture()
+        context["ChainEventType"] = NS()
+        self.assertFalse(options(owner, scope="base")["data"]["filemanager_sync_supported"])
 
     def test_shared_scope_cache_and_refresh(self):
         owner, options, context = fixture()
