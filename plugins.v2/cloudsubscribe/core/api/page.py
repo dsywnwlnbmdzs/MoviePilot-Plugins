@@ -12,7 +12,7 @@ import pytz
 from app.core.config import settings
 from app.core.metainfo import MetaInfo
 from app.log import logger
-from app.schemas.types import MediaType, NotificationType
+from app.schemas.types import ChainEventType, EventType, MediaType, NotificationType
 
 from .. import CloudDriveCapability, OwnerDelegator
 from ..config import UIConfig
@@ -544,6 +544,8 @@ class PageApi(OwnerDelegator):
                         **_display_catalog(),
                         "defaults": UIConfig.normalize_config(UIConfig.get_default_config()),
                         "scoped_strm_enabled": scoped_enabled(),
+                        "filemanager_sync_supported": (hasattr(EventType, "StorageChanged")
+                                                       and hasattr(ChainEventType, "StorageDeleting")),
                         "mediaservers": UIConfig.get_media_server_options(),
                         "checkin_schemas": get_checkin_schemas(),
                         "cloud_drives": cloud_drives,

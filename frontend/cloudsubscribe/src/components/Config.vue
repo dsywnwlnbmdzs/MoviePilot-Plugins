@@ -790,6 +790,7 @@ const qrVisible = ref(false),
   messageVisible = ref(false)
 const options = reactive({
   scopedStrmEnabled: false,
+  filemanagerSyncSupported: false,
   inboxNamingDefaultPrompt: null,
   sections: [],
   subscribes: [],
@@ -954,6 +955,7 @@ const sourceTest = reactive({
 
 function applyOptions(data) {
   applyDisplayCatalog(data)
+  if ("filemanager_sync_supported" in data) options.filemanagerSyncSupported = data.filemanager_sync_supported === true
   if ("scoped_strm_enabled" in data) options.scopedStrmEnabled = data.scoped_strm_enabled === true
   if (typeof data.defaults?.auto_inbox_ai_prompt === "string") {
     options.inboxNamingDefaultPrompt = data.defaults.auto_inbox_ai_prompt

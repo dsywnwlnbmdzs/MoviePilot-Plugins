@@ -239,6 +239,8 @@ class Organizer:
         self.progress = progress
         self.file_event = file_event
         self.preserve_source_name = preserve_source_name
+        self.renamed_file_ids = None
+        self.directory_ids = {}
         self.entries = []
         self.inventory = []
         self.index = defaultdict(list)
@@ -276,6 +278,9 @@ class Organizer:
                 count += len(files) + len(dirs)
                 if count > self.max_entries or len(parts) > 65:
                     raise ScopeError("Local STRM inventory limit")
+                if self.renamed_file_ids is not None:
+                    st = os.fstat(fd)
+                    self.directory_ids[parts] = (st.st_dev, st.st_ino)
                 self.directory_names[parts] = tuple(files)
                 for name in files:
                     path = (*parts, name)
@@ -515,7 +520,13 @@ class Organizer:
                         self.stats["pending_examples"].append("/".join(old) if old else
                             "/".join((self.account, *relative, item.name)))
             if self.preserve_source_name:
-                desired = (*relative, output_name(item.name))
+                # 只改目录时保留用户已整理的 STRM 文件名。
+                name = output_name(item.name)
+                if old and self.renamed_file_ids is not None and str(item.id) not in self.renamed_file_ids:
+                    name = old[-1]
+                    if iso and not name.lower().endswith(".iso.strm"):
+                        name = name[:-5] + ".iso.strm"
+                desired = (*relative, name)
             if desired:
                 target = (self.account, *desired)
             elif old:

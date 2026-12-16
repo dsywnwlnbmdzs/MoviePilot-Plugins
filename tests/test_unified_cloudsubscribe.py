@@ -22,7 +22,7 @@ class UnifiedContracts(unittest.TestCase):
         match = re.search(r'^\s*plugin_version\s*=\s*"([^"]+)"', source, re.M)
         self.assertIsNotNone(match)
         self.assertEqual(match.group(1), expected)
-        self.assertEqual(expected, "1.7.20")
+        self.assertEqual(expected, "1.7.21")
 
     @unittest.skipUnless(sys.version_info >= (3, 14), "full syntax check runs inside Python 3.14 candidate")
     def test_runtime_python_syntax(self):
@@ -38,7 +38,7 @@ class UnifiedContracts(unittest.TestCase):
         registration = (PLUGIN / "core/api/registration.py").read_text(encoding="utf-8")
         self.assertIn('options.strm_smart_naming_supported = data.strm_smart_naming_supported === true', config)
         self.assertIn('options.scopedStrmEnabled = data.scoped_strm_enabled === true', config)
-        for field in ("strm_smart_naming_enabled", "strm_naming_panel", "scoped_strm_scan_enabled",
+        for field in ("strm_filemanager_sync_enabled", "strm_smart_naming_enabled", "strm_naming_panel", "scoped_strm_scan_enabled",
                       "scoped_strm_scan_on_start", "scoped_strm_cleanup_enabled",
                       "scoped_strm_run_action", "scoped_strm_status_action"):
             self.assertIn('key: "' + field + '"', fields)

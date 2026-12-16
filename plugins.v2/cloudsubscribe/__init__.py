@@ -109,7 +109,7 @@ class CloudSubscribe(_PluginBase):
     # 插件图标
     plugin_icon = "https://raw.githubusercontent.com/odomu/MoviePilot-Plugins/main/icons/cloud.png"
     # 插件版本
-    plugin_version = "1.7.20"
+    plugin_version = "1.7.21"
     # 插件作者
     plugin_author = "odomu"
     # 作者主页
@@ -374,6 +374,19 @@ class CloudSubscribe(_PluginBase):
     def on_resource_download(self, event: Event):
         return self._get_component(PluginEventHandler).on_resource_download(event)
 
+    if hasattr(EventType, "StorageChanged") and hasattr(ChainEventType, "StorageDeleting"):
+        @eventmanager.register(ChainEventType.StorageDeleting)
+        def on_storage_deleting(self, event: Event):
+            """记录删除前的实际媒体身份，不修改网盘或本地文件。"""
+            from .core.services.filemanager import receive
+            receive(self, event.event_data, before=True)
+
+        @eventmanager.register(EventType.StorageChanged)
+        def on_storage_changed(self, event: Event):
+            """只接收文件管理器确认成功的操作。"""
+            from .core.services.filemanager import receive
+            receive(self, event.event_data)
+
     @eventmanager.register(EventType.TransferComplete)
     def on_transfer_complete(self, event: Event):
         return self._get_component(PluginEventHandler).on_transfer_complete(event)
@@ -523,6 +536,7 @@ class CloudSubscribe(_PluginBase):
             "platform_media_sync_enabled",
             "platform_delete_linkage_enabled",
             "scoped_strm_cleanup_enabled",
+            "strm_filemanager_sync_enabled",
             "video_extensions",
             "subtitle_extensions",
         }
