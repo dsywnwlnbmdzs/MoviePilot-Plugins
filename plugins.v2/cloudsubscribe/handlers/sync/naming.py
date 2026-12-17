@@ -1,7 +1,7 @@
 """媒体文件命名、目标分类路径计算与资源扫描服务。"""
 
 import copy
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from app.core.context import MediaInfo
@@ -37,6 +37,8 @@ from ...core.media import media_identity
 from ...utils import FileMatcher, MediaFileParser
 from .baseline import normalize_platform_cache_key
 from ...utils.episodes import format_episode_ranges
+from ...utils.cloud_routing import (DEFAULTS, collection_path, media_kind, movie_template, resolve_relative,
+                                   subscription_season_candidates)
 from .utils import (
     is_upgrade_backup_name,
     strip_upgrade_backup_suffix,
@@ -129,10 +131,19 @@ class SyncNamingService(OwnerDelegator):
             source_name: str,
             season: int = None,
             episode: int = None,
+            routing_override=None,
     ) -> Optional[Path]:
-        """使用当前分类目录和重命名模板生成完整目标路径。"""
+        """使用统一的网盘分类及命名路径（本地镜像与网盘一致）。"""
         effective_media = self._effective_mediainfo(subscribe, mediainfo)
-        classified_root = self._platform_classified_root(
+        if routing_override is not None:
+            route, reader, cloud_root = routing_override
+        else:
+            route = getattr(self, "_cloud_routing", None)
+            reader = getattr(self, "_cloud_directories", None)
+            cloud_root = getattr(self, "_CLOUD_MEDIA_ROOT", root_path)
+        if not isinstance(route, dict):
+            route = None
+        classified_root = Path(root_path) if route else self._platform_classified_root(
             root_path, subscribe, effective_media
         )
         if not classified_root:
@@ -163,6 +174,26 @@ class SyncNamingService(OwnerDelegator):
                 relative_name = f"{clean_title}{year_part}/Season {s_num}/{clean_title} - S{s_num:02d}E{e_num:02d}{source_suffix}"
             else:
                 relative_name = f"{clean_title}{year_part}/{clean_title}{year_part}{source_suffix}"
+        relative_name = movie_template(effective_media, relative_name, source_name)
+        if route:
+            def list_dirs(path):
+                if not reader:
+                    raise ValueError("无法确认目标网盘目录")
+                checked, files = self._resolve_and_list(reader, str(path))
+                if not checked:
+                    raise ValueError("目标网盘目录读取失败，已停止整理以避免重复目录")
+                return [item.name for item in files if item.is_directory]
+
+            relative_name = resolve_relative(
+                route, cloud_root, effective_media,
+                self._resolve_classification_category(subscribe, effective_media),
+                relative_name, season, list_dirs,
+            )
+        else:
+            grouped = collection_path(effective_media, relative_name)
+            if grouped != PurePosixPath(relative_name):
+                relative_name = (PurePosixPath(*grouped.parts[1:])
+                                 if classified_root.name == grouped.parts[0] else grouped)
         return classified_root / Path(relative_name)
 
     def _platform_target_file(
@@ -173,10 +204,16 @@ class SyncNamingService(OwnerDelegator):
             source_name: str,
             season: int = None,
             episode: int = None,
+            routing_override=None,
     ) -> Optional[Path]:
         """生成平台目标文件路径。"""
+        if routing_override is None:
+            return self._platform_rename_path(
+                root_path, subscribe, mediainfo, source_name, season, episode
+            )
         return self._platform_rename_path(
-            root_path, subscribe, mediainfo, source_name, season, episode
+            root_path, subscribe, mediainfo, source_name, season, episode,
+            routing_override=routing_override,
         )
 
     def _platform_target(
@@ -187,11 +224,18 @@ class SyncNamingService(OwnerDelegator):
             source_name: str,
             season: int = None,
             episode: int = None,
+            routing_override=None,
     ) -> Tuple[str, str]:
         """生成平台分类后的目标目录和规范文件名。"""
-        full_path = self._platform_target_file(
-            root_path, subscribe, mediainfo, source_name, season, episode
-        )
+        if routing_override is None:
+            full_path = self._platform_target_file(
+                root_path, subscribe, mediainfo, source_name, season, episode
+            )
+        else:
+            full_path = self._platform_target_file(
+                root_path, subscribe, mediainfo, source_name, season, episode,
+                routing_override=routing_override,
+            )
         if not full_path:
             return "", ""
         parent_posix = full_path.parent.as_posix()
@@ -671,6 +715,15 @@ class SyncNamingService(OwnerDelegator):
         """当前目标网盘名称，未获取到时回退为通用称呼。"""
         return str(getattr(getattr(self, "_cloud_drive", None), "name", "") or "网盘")
 
+    def _episode_inventory(self, *, create=False):
+        from ...core.api.media_view import episode_inventory
+        provider = self._cloud_drive
+        if not provider or not self._local_resource_path or self._cloud_drive_registry.get(provider.key) is not provider:
+            raise ValueError("订阅网盘账号未确认")
+        return episode_inventory(self._plugin.get_data_path(), Path(self._local_resource_path).parent,
+                                 provider, self._scoped_strm_key, self._scoped_route,
+                                 self._CLOUD_MEDIA_ROOT, create=create)
+
     def _scan_cloud_resource_episodes(
             self,
             subscribe,
@@ -679,17 +732,81 @@ class SyncNamingService(OwnerDelegator):
             start_episode: int,
             total_episode: int,
     ) -> Tuple[bool, Set[int], str]:
-        """扫描平台规则生成的网盘季目录；目录不存在时不创建。"""
-        valid, episode_files, cloud_path = self._scan_cloud_resource_episode_files(
-            subscribe=subscribe,
-            mediainfo=mediainfo,
-            season=season,
-            start_episode=start_episode,
-            total_episode=total_episode,
-        )
-        drive_name = self._cloud_drive_name()
-        label = f"{drive_name}媒体路径 {cloud_path}" if cloud_path else f"{drive_name}媒体路径"
-        return valid, set(episode_files), label
+        """普通补集优先查询本地签名 STRM；非分盘部署保留旧网盘核对。"""
+        from ...utils.account_strm import enabled as scoped_enabled
+        if scoped_enabled():
+            try:
+                index = self._episode_inventory()
+                effective = self._effective_mediainfo(subscribe, mediainfo)
+                checked, episodes, reason = index.query(
+                    effective, subscribe, season, start_episode, total_episode,
+                    lambda name: self._parse_resource_episode_names(
+                        [name], season, subscribe=subscribe))
+                if not checked:
+                    logger.warning(f"订阅 STRM 索引未确认（{reason}），暂停补集；请运行分盘 STRM 扫描")
+                return checked, episodes, "本地 STRM 集数索引"
+            except Exception as error:
+                logger.warning(f"订阅 STRM 索引不可用（{type(error).__name__}），请先扫描 STRM")
+                return False, set(), "本地 STRM 集数索引"
+        cloud_root = getattr(self, "_CLOUD_MEDIA_ROOT", "/")
+        reader = getattr(self, "_cloud_directories", None)
+        label = f"{self._cloud_drive_name()}媒体路径"
+        if not reader:
+            return False, set(), label
+        try:
+            # External/manual cloud writes do not invalidate our runtime directory cache.
+            # Resolve directly, without the cached _resolve_resource_season_dir.
+            reader.refresh_directories()
+            kwargs = dict(root_path=cloud_root, subscribe=subscribe, mediainfo=mediainfo,
+                          source_name=getattr(subscribe, "name", None) or mediainfo.title,
+                          season=season, episode=1)
+            primary = self._platform_rename_path(**kwargs)
+            legacy = self._platform_rename_path(**kwargs, routing_override=(None, reader, cloud_root))
+            if not primary:
+                return False, set(), label
+            effective = self._effective_mediainfo(subscribe, mediainfo)
+            category = self._resolve_classification_category(subscribe, effective)
+            route = getattr(self, "_cloud_routing", None)
+            extra = set()
+            if media_kind(effective, category) == "anime":
+                root = Path(cloud_root)
+                extra.update((root / DEFAULTS["anime"], root / DEFAULTS["tv"] / DEFAULTS["anime"]))
+                if isinstance(route, dict):
+                    extra.update((root.joinpath(*route["dirs"]["anime"]),
+                                  root.joinpath(*route["dirs"]["tv"], DEFAULTS["anime"])))
+            listings = {}
+
+            def read(path):
+                path = str(path)
+                if path not in listings:
+                    checked, files = self._resolve_and_list(reader, path)
+                    if not checked:
+                        raise ValueError("目标网盘目录未能核实")
+                    listings[path] = files
+                return listings[path]
+
+            paths = subscription_season_candidates(
+                cloud_root, primary.parent, legacy.parent if legacy else None,
+                effective, season, extra,
+                lambda path: [item.name for item in read(path) if item.is_directory],
+            )
+            found = set()
+            for path in paths:
+                for item in read(path):
+                    if item.is_directory or not MediaFileParser.is_video(item.name):
+                        continue
+                    episodes = self._parse_resource_episode_names(
+                        [item.name], season, subscribe=subscribe)
+                    if not episodes:
+                        # Unknown video identities must not turn into duplicate downloads.
+                        raise ValueError("季目录存在无法确认集号的视频")
+                    found.update(episode for episode in episodes
+                                 if episode >= start_episode and
+                                 (not total_episode or episode <= total_episode))
+            return True, found, label
+        except Exception as error:
+            logger.warning(f"订阅网盘核对未完成，本轮暂停补集：{type(error).__name__}")
+            return False, set(), label
 
     def _find_cloud_movie_file(
             self,

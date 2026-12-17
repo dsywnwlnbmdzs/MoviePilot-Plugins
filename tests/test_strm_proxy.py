@@ -152,6 +152,48 @@ class TestStrmProxyContract(unittest.TestCase):
         self.assertEqual(result.status_code, 404)
 
 
+class TestScoped115PlaybackHeaders(unittest.TestCase):
+    def test_ua_binding_and_redirect(self):
+        drive = StubDrive(url="https://115cdn.com/a?f=1")
+        drive.key = "115"
+        drive.resolve_download_link = Mock(return_value=(drive.url, {"user-agent": "Emby/1.0"}))
+        api = build_api(drive=drive)
+        with patch.object(_proxy, "scoped_enabled", return_value=True), \
+                patch.object(_proxy, "resolve_path", return_value=(drive, "fixture")):
+            result = api.handle_request({}, request_headers={"User-Agent": "Emby/1.0"}, scoped_path="/fixture")
+        self.assertEqual(result.status_code, 302)
+        self.assertEqual(drive.resolve_download_link.call_args.kwargs, {"user_agent": "Emby/1.0"})
+
+    def test_internal_force_relay_keeps_115_ua(self):
+        drive = StubDrive(url="https://115cdn.com/a?f=1")
+        drive.key = "115"
+        drive.resolve_download_link = Mock(return_value=(drive.url, {"user-agent": "Emby/1.0"}))
+        api = build_api(drive=drive)
+        result = _proxy.ProxyResult(status_code=206)
+        with patch.object(_proxy, "scoped_enabled", return_value=True), \
+                patch.object(_proxy, "resolve_path", return_value=(drive, "fixture")), \
+                patch.object(api, "_relay_result", return_value=result) as relay:
+            self.assertIs(api.handle_request({}, request_headers={"User-Agent": "Emby/1.0"},
+                                           scoped_path="/fixture", force_relay=True), result)
+            self.assertEqual(relay.call_args.args[1], {"user-agent": "Emby/1.0"})
+
+    def test_ua_mismatch_or_cookie_needs_relay(self):
+        for headers in ({"user-agent": "other"}, {"User-Agent": "Emby", "Cookie": "synthetic"}):
+            self.assertTrue(_proxy._p115_needs_relay("https://115cdn.com/a?f=1", headers, "Emby"))
+        self.assertFalse(_proxy._p115_needs_relay("https://115cdn.com/a?f=1", {"User-Agent": "Emby"}, "Emby"))
+
+    def test_missing_required_headers_fails_closed(self):
+        with self.assertRaises(ValueError):
+            _proxy._p115_needs_relay("https://115cdn.com/a?f=3", {"User-Agent": "Emby"}, "Emby")
+        with self.assertRaises(ValueError):
+            _proxy._p115_needs_relay("https://115cdn.com/a?f=1", {}, "Emby")
+
+    def test_missing_or_invalid_ua_uses_private_relay(self):
+        for headers in ({}, {"User-Agent": "x\r\nCookie: invalid"}, {"user-agent": "x", "User-Agent": "y"}):
+            self.assertEqual(_proxy._p115_playback_user_agent(headers), ("", "CloudSubscribe/1.0"))
+        self.assertTrue(_proxy._p115_needs_relay("https://115cdn.com/a?f=1", {"User-Agent": "CloudSubscribe/1.0"}, ""))
+
+
 class TestPortCheck(unittest.TestCase):
     """端口占用检测：空闲端口可用、被占用端口给出原因。"""
 

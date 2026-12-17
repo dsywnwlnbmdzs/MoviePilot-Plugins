@@ -180,6 +180,7 @@
                   :config="config"
                   :options="options"
                   :api="api"
+                  :naming-api="pluginApi.config"
                   :refreshing-accounts="refreshingAccounts"
                   :testing-source="testingSource"
                   :testing-auto-subscribe="testingAutoSubscribe"
@@ -187,6 +188,11 @@
                   :testing-auto-subscribe-proxy="testingAutoSubscribeProxy"
                   :hdhive-oauth-action="hdhiveOauthAction"
                   :proxy-port-status="proxyPortStatus"
+                  :scan-state="scanState"
+                  :inbox-state="inboxState"
+                  :scoped-action-busy="scopedActionBusy"
+                  :scoped-action-result="scopedActionResult"
+                  @scoped-action="runScopedMaintenance"
                   @scan="openQrCode"
                   @browse-directory="openDirectoryPicker"
                   @test-source="openSourceTest"
@@ -574,6 +580,7 @@
 <script setup>
 import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue"
 import { useDisplay } from "vuetify"
+import { label, useStrmScan } from "../composables/useStrmScan"
 import ConfigSection from "./config/ConfigSection.vue"
 import { createConfigSections } from "../config/fields.js"
 import { createResourceTypeItems } from "../config/fields/helpers.js"
@@ -598,6 +605,10 @@ const props = defineProps({
 const emit = defineEmits(["save", "close", "switch", "layout"])
 const api = props.api
 const pluginApi = createPluginApi(api, () => props.pluginId || "CloudSubscribe")
+const scopedActionBusy = ref("")
+const scopedActionResult = ref(null)
+const { state: scanState, start: startScan } = useStrmScan(pluginApi.config, scopedActionBusy)
+const { state: inboxState, start: startInbox } = useStrmScan(pluginApi.config, scopedActionBusy, "inbox")
 
 const pluginDetail = ref(null)
 
@@ -778,11 +789,15 @@ const qrVisible = ref(false),
   messageType = ref("success"),
   messageVisible = ref(false)
 const options = reactive({
+  scopedStrmEnabled: false,
+  filemanagerSyncSupported: false,
+  inboxNamingDefaultPrompt: null,
   sections: [],
   subscribes: [],
   mediaservers: [],
   mediaLibraryWebhookUrls: {},
   strmVariables: [],
+  strm_smart_naming_supported: false,
   strmSample: "",
   strmProxyTemplate: "",
   strmProxyPortMissing: false,
@@ -940,6 +955,11 @@ const sourceTest = reactive({
 
 function applyOptions(data) {
   applyDisplayCatalog(data)
+  if ("filemanager_sync_supported" in data) options.filemanagerSyncSupported = data.filemanager_sync_supported === true
+  if ("scoped_strm_enabled" in data) options.scopedStrmEnabled = data.scoped_strm_enabled === true
+  if (typeof data.defaults?.auto_inbox_ai_prompt === "string") {
+    options.inboxNamingDefaultPrompt = data.defaults.auto_inbox_ai_prompt
+  }
   Object.entries(data.defaults || {}).forEach(([key, value]) => {
     if (!(key in config)) config[key] = value
   })
@@ -957,6 +977,9 @@ function applyOptions(data) {
       data.media_library_webhook_urls && typeof data.media_library_webhook_urls === "object"
         ? data.media_library_webhook_urls
         : {}
+  }
+  if ("strm_smart_naming_supported" in data) {
+    options.strm_smart_naming_supported = data.strm_smart_naming_supported === true
   }
   if ("strm_variables" in data) {
     options.strmVariables = Array.isArray(data.strm_variables) ? data.strm_variables : []
@@ -1069,6 +1092,12 @@ function notify(text, type = "success") {
   message.value = text
   messageType.value = type
   messageVisible.value = true
+}
+
+function runScopedMaintenance(action) {
+  if (scopedActionBusy.value) return
+  if (action === "scan" || action === "scan_status") return startScan(action)
+  if (action === "inbox" || action === "inbox_status") return startInbox(action)
 }
 
 async function testSearchProxy() {

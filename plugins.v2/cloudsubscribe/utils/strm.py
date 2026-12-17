@@ -1,5 +1,6 @@
 """STRM 内容与本地目标路径生成。"""
 import re
+import tempfile
 from pathlib import Path, PurePosixPath
 from string import Formatter
 from typing import Any, Dict, Iterable, Mapping, Optional, Tuple
@@ -162,6 +163,8 @@ class StrmGenerator:
             raise StrmTemplateError(
                 f"目标目录不在网盘根路径下：{normalized_dir}（根路径：{normalized_root}）"
             )
+        if ".." in PurePosixPath(relative).parts:
+            raise StrmTemplateError("STRM 目录包含越界路径")
         return PurePosixPath(relative)
 
     def render(
@@ -199,6 +202,10 @@ class StrmGenerator:
             file_name: str,
     ) -> Path:
         """按网盘目录映射计算 STRM 本地路径，不创建目录或文件。"""
+        if (not isinstance(file_name, str) or not file_name or file_name in {".", ".."}
+                or "/" in file_name or "\\" in file_name
+                or any(ord(c) < 32 or ord(c) == 127 for c in file_name)):
+            raise StrmTemplateError("STRM 文件名无效")
         local_root_text = str(local_root or "").strip()
         if not local_root_text:
             raise StrmTemplateError("本地挂载媒体根路径不能为空")
@@ -209,7 +216,8 @@ class StrmGenerator:
         target_resolved = local_dir.resolve(strict=False)
         if target_resolved != root_resolved and root_resolved not in target_resolved.parents:
             raise StrmTemplateError(f"STRM 目标目录越出本地挂载根路径：{target_resolved}")
-        return local_dir / f"{Path(file_name).stem}.strm"
+        suffix = ".iso.strm" if Path(file_name).suffix.lower() == ".iso" else ".strm"
+        return local_dir / (Path(file_name).stem + suffix)
 
     def write(
             self,
@@ -232,7 +240,19 @@ class StrmGenerator:
             file_name=file_name,
         )
         strm_path.parent.mkdir(parents=True, exist_ok=True)
-        temp_path = strm_path.with_suffix(f"{strm_path.suffix}.tmp")
-        temp_path.write_text(content, encoding="utf-8")
-        temp_path.replace(strm_path)
+        # Unique temporary file prevents concurrent writers or a pre-created .tmp symlink.
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8",
+                                         dir=strm_path.parent, prefix=".strm-", delete=False) as tmp:
+            temp_path = Path(tmp.name)
+            try:
+                tmp.write(content)
+                tmp.flush()
+                temp_path.chmod(0o644)
+            except BaseException:
+                temp_path.unlink(missing_ok=True)
+                raise
+        try:
+            temp_path.replace(strm_path)
+        finally:
+            temp_path.unlink(missing_ok=True)
         return strm_path, content

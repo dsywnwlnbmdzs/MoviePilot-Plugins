@@ -1,6 +1,9 @@
 """网盘提供方生命周期与凭据同步管理器。"""
 
 from typing import Any, Dict, List, Optional
+from dataclasses import replace
+from threading import RLock
+from ..utils.account_strm import DRIVE_NAMES, enabled as scoped_enabled, binding
 
 from app.log import logger
 
@@ -19,6 +22,7 @@ class CloudDriveManager:
 
     def __init__(self, plugin: Any):
         self._plugin = plugin
+        self._registration_lock = RLock()
         self.registry: CloudDriveRegistry = CloudDriveRegistry()
         self.active_drive: Optional[CloudDriveProvider] = None
         self._clients: Dict[str, Any] = {}
@@ -72,12 +76,20 @@ class CloudDriveManager:
         return context
 
     def register_provider(self, key: str) -> bool:
+        with self._registration_lock:
+            return self._register_provider(key)
+
+    def _register_provider(self, key: str) -> bool:
         """根据网盘标识动态注册单个驱动。"""
         def_map = {d.id: d for d in DriverRegistry.get_definitions()}
         def_cls = def_map.get(key)
         if not def_cls:
             return False
 
+        scoped = scoped_enabled() and key in DRIVE_NAMES
+        if scoped:
+            # Revoke old links while an explicit reauthorization is being verified.
+            self.registry.unregister(key)
         client = None
         try:
             client = def_cls.create_client(
@@ -87,6 +99,15 @@ class CloudDriveManager:
             if client:
                 provider = def_cls.create_provider(client, self._plugin.__dict__)
                 if provider:
+                    if scoped:
+                        try:
+                            account = client.get_playback_account_id()
+                            provider = replace(provider, playback_binding=binding(
+                                self._plugin._scoped_strm_key, key, account
+                            ))
+                        except Exception as error:
+                            # Transfer may still work; no unverified account receives signed playback links.
+                            logger.warning(f"网盘播放账号身份未确认：{key} ({type(error).__name__})")
                     old_client = self._clients.get(key)
                     self.registry.register(provider, replace=True)
                     self._clients[key] = client
@@ -118,6 +139,17 @@ class CloudDriveManager:
                 except Exception:
                     pass
 
+        if scoped:
+            previous = self._clients.pop(key, None)
+            if previous is not None and hasattr(previous, "close"):
+                try:
+                    previous.close()
+                except Exception:
+                    pass
+            if getattr(self.active_drive, "key", None) == key:
+                self.active_drive = None
+                self._plugin._cloud_drive = None
+                self._plugin._cloud_drive_resource_types = frozenset()
         return False
 
     def get_qrcode_service(self, key: str) -> Any:
@@ -178,6 +210,11 @@ class CloudDriveManager:
             )
 
     def close(self) -> None:
+        """Do not close a provider during a verified, explicit cloud mutation."""
+        with self._registration_lock:
+            self._close_registered_clients()
+
+    def _close_registered_clients(self) -> None:
         """安全释放所有网盘驱动资源。"""
         for key, client in list(self._clients.items()):
             if client and hasattr(client, "close"):

@@ -6,6 +6,7 @@ from typing import Any, Dict, List, Optional
 
 from .client import P115CheckinError, P115ClientManager
 from .provider import create_p115_provider
+from .native_open import storage_options
 from ...core.definitions import (
     CheckinDefinition,
     DriverDefinition,
@@ -82,6 +83,27 @@ class P115DriverDefinition(DriverDefinition):
                         hint="可直接填写或点击右侧二维码按钮扫码登录",
                         scan_provider="115",
                         cols=12,
+                    ),
+                    FieldSpec(
+                        key="p115_playback_mode",
+                        label="115 播放授权方式",
+                        type="select",
+                        default="cookie",
+                        options=[
+                            {"title": "Cookie（现有方式）", "value": "cookie"},
+                            {"title": "MoviePilot 原生 OpenAPI（扫码授权）", "value": "mp_openapi"},
+                        ],
+                        hint="仅切换播放取链方式，Cookie 仍用于转存、整理及签到。",
+                        cols=6,
+                    ),
+                    FieldSpec(
+                        key="p115_mp_storage_id",
+                        label="MP 115 存储实例",
+                        type="select",
+                        default="",
+                        options=storage_options(),
+                        hint="先在 MP 系统设置的存储管理添加 115 并完成扫码授权，再重新打开此页选择同一账号。仅 OpenAPI 播放模式使用。",
+                        cols=6,
                     ),
                     FieldSpec(
                         key="p115_transfer_path",

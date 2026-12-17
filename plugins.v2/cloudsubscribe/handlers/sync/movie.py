@@ -233,12 +233,15 @@ class MovieSyncProcessor(OwnerDelegator):
             # 洗版比对以“已取得有效基线”为准，不再要求网盘必须存在实体文件。
             has_upgrade_baseline = is_best_version and movie_history_score >= 0
 
-            if not manual_resources:
-                release_date = self._calendar_date(mediainfo.release_date)
-                if release_date and release_date > datetime.date.today():
+            preparation = getattr(subscribe, "_cloudsubscribe_preparation", {}) or {}
+            if preparation.get("release_gate") and not manual_resources and not transient_target:
+                from ...utils.subscription_schedule import calendar_date, next_recheck
+                release_date = calendar_date(mediainfo.release_date)
+                today = datetime.date.today()
+                if release_date and release_date > today:
                     self.defer_subscribe_until(
                         subscribe,
-                        release_date,
+                        next_recheck({1: release_date}, today),
                         f"电影上映日期为 {release_date.isoformat()}",
                     )
                     logger.debug(
@@ -583,6 +586,8 @@ class MovieSyncProcessor(OwnerDelegator):
                             save_dir, target_name = self._platform_target(
                                 self._CLOUD_MEDIA_ROOT, subscribe, mediainfo, file_name
                             )
+                            from ...core.services.inbox_naming import transfer_name
+                            target_name = transfer_name(self, mediainfo, file_name, target_name)
                             if is_upgrade and self._upgrade_mode == "coexist":
                                 target_name = self._coexist_target_name(
                                     target_name,

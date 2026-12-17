@@ -44,7 +44,8 @@ class MediaLibraryApi(OwnerDelegator):
             channel = str(getattr(event_info, "channel", "") or "").strip().lower()
             payload = getattr(event_info, "json_object", None) or {}
 
-        if event_name in self._MEDIA_DELETE_EVENTS:
+        from ...utils.account_strm import enabled as scoped_enabled
+        if event_name in self._MEDIA_DELETE_EVENTS and not scoped_enabled():
             return self._handle_media_delete_notice(event_info)
 
         if not self._platform_media_sync_enabled:
@@ -53,7 +54,8 @@ class MediaLibraryApi(OwnerDelegator):
             (getattr(event_info, "server_name", None) if not isinstance(event_info, dict) else event_info.get(
                 "server_name")) or ""
         ).strip()
-        if channel != "emby" or event_name not in self._PLATFORM_SYNC_EVENTS:
+        sync_events = self._PLATFORM_SYNC_EVENTS | (self._MEDIA_DELETE_EVENTS if scoped_enabled() else set())
+        if channel != "emby" or event_name not in sync_events:
             return False
         if not server_name:
             logger.debug("平台 Emby Webhook 缺少媒体服务器来源，跳过数据同步")
@@ -128,6 +130,10 @@ class MediaLibraryApi(OwnerDelegator):
 
     def _handle_media_delete_notice(self, event_info: Any) -> bool:
         """按媒体库删除通知的条目路径，联动清理插件历史、网盘文件与本地 STRM。"""
+        from ...utils.account_strm import enabled as scoped_enabled
+        if scoped_enabled():
+            # A library event is not proof that an administrator deleted a file.
+            return False
         if not self._platform_media_sync_enabled:
             logger.info("收到媒体库删除通知，但总开关「接收媒体库通知」未开启，已跳过联动删除")
             return False

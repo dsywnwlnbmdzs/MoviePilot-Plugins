@@ -485,6 +485,16 @@ class P115ClientManager:
             )
             return False
 
+    def get_playback_account_id(self) -> str:
+        """Verify a stable identity using the authenticated account API."""
+        from ...utils.account_strm import identity, ScopeError
+        if not self.client:
+            raise ScopeError("115 account not connected")
+        response = self._rate_limited_call(self.client.user_my_info)
+        check_response(response)
+        data = response.get("data") or {}
+        return identity(data.get("uid"), data.get("user_id"), response.get("uid"))
+
     def get_account_info(self, cache_ttl: int = 3600) -> Dict[str, Any]:
         """返回配置页展示所需的脱敏账号和容量信息。"""
         if not self.client:

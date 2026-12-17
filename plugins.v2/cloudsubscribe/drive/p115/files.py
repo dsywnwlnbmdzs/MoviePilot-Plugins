@@ -112,6 +112,33 @@ class P115DirectoryReader:
 class P115FileQuery:
     manager: Any
 
+    def inspect_pickcode(self, pickcode: str):
+        """Only an explicit matching 115 permanent-deletion record proves a stale pointer."""
+        try:
+            client = self.manager.client
+            fid = int(client.to_id(pickcode))
+            if fid <= 0:
+                return "unknown", None
+            response = self.manager.rate_limiter.call(client.fs_file, fid)
+            if not isinstance(response, dict) or response.get("state") is not True:
+                return "unknown", None
+            rows = response.get("data")
+            if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
+                return "unknown", None
+            raw = rows[0]
+            code = raw.get("pc") or raw.get("pick_code") or raw.get("pickcode")
+            if str(raw.get("fid") or raw.get("file_id")) != str(fid) or code != pickcode:
+                return "unknown", None
+            area = str(raw.get("aid") or raw.get("area_id") or "")
+            if area == "120":
+                return "deleted", None
+            item = cloud_file(raw)
+            if item and not item.is_directory and area in {"1", "12"}:
+                return "live", item
+        except Exception:
+            pass
+        return "unknown", None
+
     def list_files_recursive(self, path: str, **kwargs: Any) -> list[CloudFile]:
         return cloud_files(self.manager.list_files_recursive(path, **kwargs))
 
@@ -140,13 +167,17 @@ class P115FileQuery:
             preserve_partial=preserve_partial,
         )
 
-    def resolve_download_link(self, file_item: CloudFile) -> tuple[str, dict]:
+    def resolve_download_link(self, file_item: CloudFile, *, user_agent=None) -> tuple[str, dict]:
         pickcode = str(file_item.playback_values.get("pickcode") or "")
         client = getattr(self.manager, "client", None)
         if not client or not pickcode:
             raise RuntimeError("115 文件缺少 pickcode 或客户端未登录")
-        value = self.manager.rate_limiter.call(client.download_url, pickcode)
-        return str(value or ""), dict(getattr(value, "headers", None) or {})
+        kwargs = {"headers": {"user-agent": user_agent}} if user_agent is not None else {}
+        value = self.manager.rate_limiter.call(client.download_url, pickcode, **kwargs)
+        headers = dict(getattr(value, "headers", None) or {})
+        if user_agent is not None and not any(str(key).lower() == "user-agent" for key in headers):
+            headers["User-Agent"] = user_agent
+        return str(value or ""), headers
 
 
 @dataclass(frozen=True)

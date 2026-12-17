@@ -1669,6 +1669,9 @@ class PostprocessService(OwnerDelegator):
             source_suffix = Path(staging_name).suffix
             if source_suffix and not dyn_name.endswith(source_suffix):
                 dyn_name = f"{Path(dyn_name).stem}{source_suffix}"
+            from ...core.services.inbox_naming import transfer_name
+            ep = target_episodes[0] if len(target_episodes) == 1 else item.get("episode")
+            dyn_name = transfer_name(self, calc_media, staging_name, dyn_name, season_val, ep)
             item["file_name"] = dyn_name
             return dyn_name
         except Exception as dyn_err:
@@ -2436,6 +2439,10 @@ class PostprocessService(OwnerDelegator):
         resource = item.get("resource") or {}
         share_url = str(item.get("share_url") or "")
         upgrade_baseline = item.get("upgrade_baseline") or {}
+        from ...core.services.inbox_naming import transfer_names
+        sources = [(ep, file.get("name"), max(1, int(season or 1)) if ep else None, ep)
+                   for ep, file, _score in matched]
+        bt_names = transfer_names(self, mediainfo, sources) if ctx.organize_enabled else {}
         for episode, source_file, current_score in matched:
             source_name = str(source_file.get("name") or "")
             baseline_key = str(episode) if episode else "movie"
@@ -2461,6 +2468,7 @@ class PostprocessService(OwnerDelegator):
                 season=max(1, int(season or 1)) if episode else None,
                 episode=episode,
             )
+            target_name = bt_names.get(episode, target_name)
             source_suffix = Path(source_name).suffix
             if source_suffix and not target_name.endswith(source_suffix):
                 target_name = f"{Path(target_name).stem}{source_suffix}"
@@ -2600,6 +2608,13 @@ class PostprocessService(OwnerDelegator):
             directory_snapshot: Optional[Any] = None,
     ) -> bool:
         """完成 Magnet 单个匹配文件的元数据刮削、STRM 生成与媒体服务器通知。"""
+        strm_path = None
+        generate = bool(self._strm_generate_enabled and self._strm_generator and self._local_resource_path)
+        if generate:
+            strm_path = self._generate_strm(
+                cloud_dir, target_name, target_file=target_file,
+                lookup_target=False, log_success=False,
+            )
         self._scrape_metadata(
             cloud_dir,
             target_name,
@@ -2607,12 +2622,7 @@ class PostprocessService(OwnerDelegator):
             season=season,
             episode=episode,
         )
-        strm_path = None
-        if self._strm_generate_enabled and self._strm_generator and self._local_resource_path:
-            strm_path = self._generate_strm(
-                cloud_dir, target_name, target_file=target_file,
-                lookup_target=False, log_success=False,
-            )
+        if generate:
             if strm_path:
                 if is_upgrade and mode != "coexist" and replace_item and directory_snapshot:
                     if not self._delete_upgrade_old_file(replace_item, directory_snapshot):
