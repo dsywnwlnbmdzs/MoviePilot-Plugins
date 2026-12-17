@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from urllib.parse import urlsplit
 
+from .bt_naming import NamingRejected, edition_tags, identity_prefix, is_standard, numbered_title
 from .account_strm import DRIVE_NAMES, ScopeError, account_root, parse_path, playback_origin, resolve_path
 from .scoped_scan import safe_name, same_signed_reference, write_new
 
@@ -54,6 +55,8 @@ def quality_tags(filename):
         (r"\btrue[ ._-]?hd\b", "TrueHD"), (r"\batmos\b", "Atmos"),
         (r"\bddp(?:[ ._-]?\d\.\d)?\b", None),
         (r"\b(?:aac|flac)\b", None),
+        (r"(?<!\w)v[123](?!\w)", None), (r"\bfinal[ ._-]+cut\b", "Final.Cut"),
+        (r"\bremastered\b", "Remastered"),
         (r"\b(?:extended|unrated|theatrical|directors[ ._-]?cut|imax)\b", None),
     )
     result = []
@@ -63,6 +66,9 @@ def quality_tags(filename):
             value = label or re.sub(r"[ _]+", ".", match[0])
             if value not in result and not (value == "HDR10" and "HDR10+" in result):
                 result.append(value)
+    for tag in edition_tags(filename):
+        if tag not in result:
+            result.append(tag)
     return result
 
 @dataclass(frozen=True)
@@ -116,6 +122,17 @@ def smart_path(relative, filename, media):
     prefix = dotted(english)
     if not title or not prefix or not re.fullmatch(r"(?:18|19|20|21)\d{2}", year):
         return None
+    # Do not turn an already organized cloud movie into a second, English-only path.
+    if media.kind == "movie" and len(relative) >= 2 and relative[0] == "电影":
+        cn = numbered_title(media.title, filename)
+        folder_name = re.sub(r"\s*[:：]\s*", "：", cn) + f" ({year})"
+        if relative[-1] == folder_name and all(safe_name(p) for p in relative):
+            try:
+                canonical = identity_prefix(cn, media.english, year)
+            except NamingRejected:
+                return None
+            if is_standard(filename, canonical):
+                return (*relative, output_name(filename))
     folder = (title + " " + english if title_key(title) != title_key(english) else english) + f" ({year})"
     group = list(relative)
     known_dirs = set(media.title_dirs)

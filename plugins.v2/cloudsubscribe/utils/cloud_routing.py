@@ -192,19 +192,96 @@ def movie_collection_folder(media):
     return folder
 
 
-def collection_path(media, relative_name, existing=()):
-    """Preserve explicit nested templates and each movie's own folder."""
-    path = PurePosixPath(relative_name)
-    if len(path.parts) != 2 or path.is_absolute() or ".." in path.parts:
-        return path
+# Only exact names from verified movie metadata, never filename prefixes.
+_MARVEL_SERIES = {
+    "蜘蛛侠": ("蜘蛛侠", "超凡蜘蛛侠", "蜘蛛侠动画", "蜘蛛侠：平行宇宙", "蜘蛛侠：英雄",
+             "Spider-Man", "The Amazing Spider-Man", "Spider-Man (Avengers)", "Spider-Man: Spider-Verse"),
+    "复仇者联盟": ("复仇者联盟", "The Avengers", "Avengers"),
+    "钢铁侠": ("钢铁侠", "Iron Man"), "雷神": ("雷神", "Thor"),
+    "美国队长": ("美国队长", "Captain America"), "金刚狼": ("金刚狼", "Wolverine", "The Wolverine"),
+    "X战警": ("X战警", "X-Men"), "死侍": ("死侍", "Deadpool"), "毒液": ("毒液", "Venom"),
+    "刀锋战士": ("刀锋战士", "Blade"), "蚁人": ("蚁人", "Ant-Man"),
+    "奇异博士": ("奇异博士", "Doctor Strange"), "黑豹": ("黑豹", "Black Panther"),
+    "银河护卫队": ("银河护卫队", "Guardians of the Galaxy"),
+    "神奇四侠": ("神奇四侠", "Fantastic Four"), "灵魂战车": ("灵魂战车", "Ghost Rider"),
+    "惩罚者": ("惩罚者", "The Punisher", "Punisher"), "惊奇队长": ("惊奇队长", "Captain Marvel"),
+}
+_MARVEL_LABELS = {_normalized(alias): name for name, aliases in _MARVEL_SERIES.items() for alias in aliases}
+# Standalone films and reboots lacking a common TMDB collection.
+_MARVEL_MOVIES = {
+    ("black widow", "2021"): "", ("eternals", "2021"): "",
+    ("shang-chi and the legend of the ten rings", "2021"): "",
+    ("the incredible hulk", "2008"): "", ("hulk", "2003"): "",
+    ("daredevil", "2003"): "", ("elektra", "2005"): "",
+    ("fantastic four", "2015"): "神奇四侠", ("the punisher", "2004"): "惩罚者",
+    ("punisher: war zone", "2008"): "惩罚者",
+    ("spider-man: into the spider-verse", "2018"): "蜘蛛侠",
+    ("spider-man: across the spider-verse", "2023"): "蜘蛛侠",
+}
+
+
+def _collection_levels(media):
     folder = movie_collection_folder(media)
-    if not folder or _COLLECTION_SUFFIX.search(path.parts[0]):
-        return path
+    normal = (folder,) if folder else ()
+    if media_kind(media) != "movie":
+        return ()
+    info = getattr(media, "tmdb_info", None)
+    info = info if isinstance(info, dict) else {}
+    for genres in (getattr(media, "genre_ids", None), info.get("genre_ids"), info.get("genres")):
+        if isinstance(genres, (list, tuple, set)) and any(
+                str(g.get("id") if isinstance(g, dict) else g) == "99" for g in genres):
+            return normal
+    label = _MARVEL_LABELS.get(_normalized(_collection_label(folder))) if folder else None
+    mid = str(getattr(media, "tmdb_id", None) or info.get("id") or "")
+    if re.fullmatch(r"[1-9]\d*", mid) and (not info.get("id") or str(info["id"]) == mid):
+        original = info.get("original_title") or getattr(media, "original_title", "")
+        year = str(getattr(media, "year", "") or "")
+        label = _MARVEL_MOVIES.get((_normalized(original), year), label)
+        companies = info.get("production_companies")
+        if label is None and isinstance(companies, (list, tuple)) and any(
+                isinstance(c, dict) and c.get("name") == "Marvel Studios" for c in companies):
+            label = ""
+    if label is None:
+        return normal
+    return ("漫威（系列）",) + ((label + "（系列）",) if label else ())
+
+
+def _existing_level(folder, existing):
     matches = [name for name in existing if _safe_name(name) and _COLLECTION_SUFFIX.search(name)
                and _normalized(_collection_label(name)) == _normalized(_collection_label(folder))]
     if len(matches) > 1:
         raise ValueError("存在多个匹配的电影系列目录，请确认后重试")
-    return PurePosixPath(matches[0] if matches else folder) / path
+    return matches[0] if matches else folder
+
+
+def collection_path(media, relative_name, existing=()):
+    """Preserve explicit nested templates and each movie's own folder."""
+    path = PurePosixPath(relative_name)
+    if len(path.parts) != 2 or path.is_absolute() or ".." in path.parts or _COLLECTION_SUFFIX.search(path.parts[0]):
+        return path
+    levels = _collection_levels(media)
+    if not levels:
+        return path
+    return PurePosixPath(_existing_level(levels[0], existing), *levels[1:]) / path
+
+
+def movie_template(media, relative_name, source):
+    """Only normalize the plain title/year template, preserving custom paths and IDs."""
+    from .bt_naming import numbered_title
+    path = PurePosixPath(relative_name)
+    if media_kind(media) != "movie" or len(path.parts) != 2 or path.is_absolute():
+        return path
+    title = str(getattr(media, "title", "") or "")
+    year = str(getattr(media, "year", "") or "")
+    label, stamp, _ = _identity(path.parts[0])
+    if not title or not year or stamp != year or label != _normalized(title):
+        return path
+    suffix = _ID.search(path.parts[0])
+    title = numbered_title(title, str(source or ""))
+    title = re.sub(r"\s*[:：]\s*", "：", title)
+    title = re.sub(r"\s*\((上|下|中)\)", r"（\1）", title)
+    folder = f"{title} ({year})" + (suffix[0] if suffix else "")
+    return PurePosixPath(folder, path.name) if _safe_name(folder) else path
 
 
 def resolve_relative(route, cloud_root, media, category, relative_name, season, list_dirs):
@@ -218,12 +295,14 @@ def resolve_relative(route, cloud_root, media, category, relative_name, season, 
     reuse = route["reuse"] and len(parts) >= 2 and media_kind(media, category) != "unknown"
     parent = PurePosixPath(cloud_root).joinpath(*base)
     names = list_dirs(parent) if reuse else []
-    grouped = collection_path(media, relative, names)
-    if grouped != relative and _normalized(base[-1]) != _normalized(grouped.parts[0]):
-        folder = grouped.parts[0]
+    grouped = collection_path(media, relative)
+    for level in grouped.parts[:-len(parts)]:
+        if _normalized(base[-1]) == _normalized(level):
+            continue
+        folder = _existing_level(level, names)
+        parent = parent / folder
         base += (folder,)
-        # A missing collection is created by the normal move, never by lookup.
-        names = list_dirs(parent / folder) if folder in names else []
+        names = list_dirs(parent) if folder in names else []
     if reuse:
         parts[0] = select_title_folder(
             names, parts[0], getattr(media, "title", ""),

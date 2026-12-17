@@ -37,7 +37,7 @@ from ...core.media import media_identity
 from ...utils import FileMatcher, MediaFileParser
 from .baseline import normalize_platform_cache_key
 from ...utils.episodes import format_episode_ranges
-from ...utils.cloud_routing import (DEFAULTS, collection_path, media_kind, resolve_relative,
+from ...utils.cloud_routing import (DEFAULTS, collection_path, media_kind, movie_template, resolve_relative,
                                    subscription_season_candidates)
 from .utils import (
     is_upgrade_backup_name,
@@ -174,6 +174,7 @@ class SyncNamingService(OwnerDelegator):
                 relative_name = f"{clean_title}{year_part}/Season {s_num}/{clean_title} - S{s_num:02d}E{e_num:02d}{source_suffix}"
             else:
                 relative_name = f"{clean_title}{year_part}/{clean_title}{year_part}{source_suffix}"
+        relative_name = movie_template(effective_media, relative_name, source_name)
         if route:
             def list_dirs(path):
                 if not reader:
@@ -190,8 +191,9 @@ class SyncNamingService(OwnerDelegator):
             )
         else:
             grouped = collection_path(effective_media, relative_name)
-            if grouped != PurePosixPath(relative_name) and classified_root.name != grouped.parts[0]:
-                relative_name = grouped
+            if grouped != PurePosixPath(relative_name):
+                relative_name = (PurePosixPath(*grouped.parts[1:])
+                                 if classified_root.name == grouped.parts[0] else grouped)
         return classified_root / Path(relative_name)
 
     def _platform_target_file(

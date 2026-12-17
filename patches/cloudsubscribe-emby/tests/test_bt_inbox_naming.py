@@ -72,3 +72,32 @@ def test_custom_inbox_prompt_does_not_override_source_validation():
     with TestCase().assertRaises(bt.NamingRejected):
         bt.render("001.Movie.2020.4K.iso", "电影.Movie.2020",
                   {"tags": ["2160p", "HEVC"], "notes": ["第1部"]})
+
+
+def test_short_prompt_and_deterministic_editions():
+    assert len(bt.DEFAULT_INBOX_PROMPT) < 220
+    title = bt.numbered_title("阿凡达：水之道", "阿凡达.2.水之道.Avatar.2022.iso")
+    assert title == "阿凡达2：水之道"
+    assert bt.numbered_title("阿凡达：水之道", "001.阿凡达.水之道.iso") == "阿凡达：水之道"
+    assert bt.identity_prefix("1917", "1917", 2019) == "1917.2019"
+    assert bt.identity_prefix("八仙！", "Eight", 2026) == "八仙！.Eight.2026"
+    source = "电影.2020.V1.Final.Cut.IMAX.2160p.Disc02.Part1.iso"
+    name = bt.render(source, "电影.Film.2020", {"tags": ["2160p"], "notes": []})
+    for token in (".V1.", ".Final.Cut.", ".IMAX.", ".Disc2.", ".Part1."):
+        assert token in name
+    assert "Part2" not in bt.evidence("Film.Part.2.2018.mkv")[0]
+    assert bt.is_standard(name, "电影.Film.2020")
+
+
+def test_movie_template_and_strm_preserve_organized_names():
+    from types import SimpleNamespace as NS
+    routing = load_module("utils.cloud_routing")
+    smart = load_module("utils.smart_strm")
+    movie = NS(title="终结者2: 审判日", type="movie", year=1991)
+    path = routing.movie_template(movie, "终结者2: 审判日（1991） {tmdb-280}/a.iso", "a.iso")
+    assert str(path) == "终结者2：审判日 (1991) {tmdb-280}/a.iso"
+    assert str(routing.movie_template(movie, "上层/自定义/a.iso", "a.iso")) == "上层/自定义/a.iso"
+    media = smart.MediaName("蜘蛛侠：纵横宇宙", "Spider-Man: Across the Spider-Verse", "2023", "movie")
+    relative = ("电影", "漫威（系列）", "蜘蛛侠（系列）", "蜘蛛侠：纵横宇宙 (2023)")
+    source = "蜘蛛侠.纵横宇宙.Spider-Man.Across.the.Spider-Verse.2023.V1.Disc1-[SGNB.次国].iso"
+    assert smart.smart_path(relative, source, media) == (*relative, source + ".strm")
