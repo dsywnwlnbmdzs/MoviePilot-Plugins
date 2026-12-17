@@ -47,7 +47,7 @@ def test_exact_sizes_per_version(wrap):
     assert [s["Size"] for s in item["MediaSources"]] == [8_000_000_001, 4_000_000_002, 555]
     assert "Size" not in item
     assert item["MediaSources"][0]["MediaStreams"] == [{"Codec": "hevc"}]
-    assert item["MediaSources"][0]["Path"] == "/strm/Drive-115/One.mkv"
+    assert item["MediaSources"][0]["Path"] == "Drive-115 - One.mkv"
 
 
 @pytest.mark.parametrize("local", [False, True])
@@ -84,4 +84,5 @@ def test_legacy_name_and_size_update(tmp_path):
         assert get(a) == ("One.mp4", 300)
     m.save_names(tmp_path, {a: ("One.mp4", 0)})
     with m.name_lookup(tmp_path, include_size=True) as get:
-        assert get(a) == ("One.mp4", None)
+        # A missing observation must not erase the last verified cloud size.
+        assert get(a) == ("One.mp4", 300)
