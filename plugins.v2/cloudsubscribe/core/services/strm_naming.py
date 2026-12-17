@@ -17,6 +17,9 @@ def english_title(info):
         value = getattr(info, field, None)
         if not isinstance(value, str) or not value.strip():
             continue
+        # TMDB original titles such as 1917, 300 and 65 are complete titles.
+        if value.strip().isascii() and value.strip().isdigit():
+            return value.strip()
         letters = [c for c in value if c.isalpha()]
         if letters and all("LATIN" in unicodedata.name(c, "") for c in letters):
             return value

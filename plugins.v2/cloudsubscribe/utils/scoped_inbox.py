@@ -3,6 +3,9 @@ from __future__ import annotations
 
 from pathlib import PurePosixPath
 from dataclasses import dataclass
+from contextlib import contextmanager
+import re
+import secrets
 import unicodedata
 
 
@@ -195,7 +198,75 @@ def cleanup_empty_parents(reader, mutation, parent, inbox, current, *, max_depth
     return removed
 
 
-def move_verified(reader, mutation, candidate, inbox, media, target_dir, target_name, current):
+def same_content(a, b):
+    sha = str(a.sha1 or "").lower()
+    return (bool(re.fullmatch("[0-9a-f]{40}", sha)) and sha != "0" * 40
+            and sha == str(b.sha1 or "").lower() and int(a.size or 0) > 0
+            and int(a.size) == int(b.size or 0))
+
+
+def inspect_target(root, parts, value, provider, key, route, item, lookup):
+    """Reject occupied targets unless signed for this file or proven permanently deleted."""
+    from .smart_strm import Organizer, directory_fd, present, read_local, same_signed_reference
+    try:
+        with directory_fd(root, parts[:-1]) as fd:
+            if not present(fd, parts[-1]):
+                return "new", None
+            payload = read_local(fd, parts[-1])
+    except FileNotFoundError:
+        return "new", None
+    except OSError:
+        raise InboxRejected("Unsafe STRM target") from None
+    if not payload:
+        raise InboxRejected("Unsafe STRM target")
+    organizer = Organizer(root, provider, key, route)
+    old, new = organizer.identity(payload), organizer.identity(value)
+    if not old or not new:
+        raise InboxRejected("Unverified STRM")
+    if old == new:
+        if not same_signed_reference(payload, value.encode("utf-8")):
+            raise InboxRejected("Incompatible STRM")
+        organizer.load()
+        if organizer.index[old] != [tuple(parts)]:
+            raise InboxRejected("Multiple STRM references")
+        return "reuse", payload
+    status, other = lookup(old[2])
+    if status == "live" and other is not None:
+        if same_content(item, other):
+            raise InboxRejected("Duplicate content")
+        raise InboxRejected("STRM destination exists")
+    if status != "deleted":
+        raise InboxRejected("Unconfirmed STRM")
+    return "stale", payload
+
+
+@contextmanager
+def repair_target(root, parts, mode, payload, current):
+    """Stage a stale signed URL only after the cloud move is confirmed; never overwrite."""
+    from .smart_strm import directory_fd, no_replace, present, read_local
+    if mode == "new":
+        yield
+        return
+    with directory_fd(root, parts[:-1]) as fd:
+        name = parts[-1]
+        if not current() or read_local(fd, name) != payload:
+            raise InboxRejected("STRM changed")
+        if mode == "reuse":
+            yield
+            return
+        backup = ".inbox-" + secrets.token_hex(16) + ".removed"
+        if mode != "stale" or not no_replace(fd, name, fd, backup):
+            raise InboxRejected("STRM changed")
+        try:
+            if not current() or read_local(fd, backup) != payload:
+                raise InboxRejected("STRM changed")
+            yield
+        finally:
+            if not present(fd, name):
+                no_replace(fd, backup, fd, name)
+
+
+def move_verified(reader, mutation, candidate, inbox, media, target_dir, target_name, current, *, before_move=None):
     """Move one exact cloud identity; never delete or overwrite a named target."""
     target_dir = root_path(str(target_dir))
     if (not candidate.parent.is_relative_to(inbox) or not target_dir.is_relative_to(media)
@@ -215,10 +286,17 @@ def move_verified(reader, mutation, candidate, inbox, media, target_dir, target_
     if any(str(f.id) != str(item.id) and f.name.casefold() == renamed for f in source):
         raise InboxRejected("Source rename conflict")
     dest_id, dest = entries(reader, target_dir)
-    if any(f.name.casefold() in {original, renamed} for f in dest):
+    occupied = [f for f in dest if f.name.casefold() in {original, renamed}]
+    if occupied:
+        if len(occupied) == 1 and not occupied[0].is_directory and same_content(item, occupied[0]):
+            raise InboxRejected("Duplicate content")
         raise InboxRejected("Destination conflict")
     if dest_id is not None and dest_id == source_id:
         raise InboxRejected("Source and destination are identical")
+    if not current():
+        raise InboxRejected("Account changed")
+    if before_move is not None:
+        before_move(item)
     if not current():
         raise InboxRejected("Account changed")
     # Provider creates the explicit target directory and applies its normal move/rename.

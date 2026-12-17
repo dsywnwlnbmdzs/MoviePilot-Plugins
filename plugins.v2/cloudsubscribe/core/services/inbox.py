@@ -26,9 +26,9 @@ from .inbox_naming import InboxNamer
 from ...utils.bt_naming import NamingRejected
 from ...utils.scan_lifecycle import InboxProgress
 from ...utils.smart_strm import MediaName
-from ...utils.scoped_inbox import (InboxRejected, discover, exact_title, move_verified,
+from ...utils.scoped_inbox import (InboxRejected, discover, exact_title, move_verified, title_key,
                                   observe, offline_clear, roots, root_path, safe_name, inbox_interval,
-                                  cleanup_empty_parents, retry_delay, STABLE_SECONDS)
+                                  cleanup_empty_parents, retry_delay, STABLE_SECONDS, inspect_target, repair_target)
 from ...utils.strm import StrmGenerator
 
 
@@ -38,6 +38,57 @@ def positive(value):
         return value if value > 0 else None
     except (TypeError, ValueError):
         return None
+
+
+class IdentityMismatch(NamingRejected):
+    def __init__(self, code, supplied, canonical):
+        super().__init__(code)
+        def display(value):
+            text = str(value or "未知")
+            if any(c in text for c in "/\\?&=#") or not text.isprintable():
+                return "无法显示"
+            return text[:96]
+        self.comparison = f"AI「{display(supplied)}」，TMDB「{display(canonical)}」"
+
+
+def verified_titles(info):
+    """MP projects TMDB alternative titles and localized translations into names."""
+    names = [getattr(info, key, None) for key in ("title", "original_title", "en_title")]
+    raw = getattr(info, "tmdb_info", None) or {}
+    for aliases in (getattr(info, "names", None), raw.get("names") if isinstance(raw, dict) else None):
+        if isinstance(aliases, (tuple, list, set)):
+            names.extend(v for v in aliases if isinstance(v, str))
+    return names
+
+
+def verified_movie_year(info, year, source, identity):
+    """Allow an adjacent release year only with independent title and dated release evidence."""
+    canonical = str(getattr(info, "year", "") or "").strip()
+    if not (re.fullmatch(r"[0-9]{4}", canonical) and re.fullmatch(r"[0-9]{4}", year)
+            and abs(int(canonical) - int(year)) == 1):
+        return False
+    if not re.search(r"(?<![0-9])" + year + r"(?![0-9pPiI])", source):
+        return False
+    original = getattr(info, "original_title", None)
+    if not original or not exact_title(identity["original_title"], [original]):
+        return False
+    # A number alone can also be a resolution or release number.
+    stem = title_key(PurePosixPath(source).stem)
+    if title_key(original) not in stem:
+        return False
+    if title_key(original).isdigit() and not (
+            exact_title(identity["title"], [info.title]) and title_key(info.title) in stem
+            and not title_key(info.title).isdigit()):
+        return False
+    releases = getattr(info, "release_dates", None) or []
+    dates = [v.get("date") for v in releases if isinstance(v, dict)]
+    raw = getattr(info, "tmdb_info", None)
+    details = raw.get("release_dates") if isinstance(raw, dict) else None
+    if isinstance(details, dict):
+        for region in details.get("results") or []:
+            if isinstance(region, dict):
+                dates.extend(v.get("release_date") for v in region.get("release_dates") or [] if isinstance(v, dict))
+    return any(re.match(year + r"-[01][0-9]-[0-3][0-9](?:T|$)", str(date)) for date in dates)
 
 
 def media_target(owner, handler, candidate, subscriptions, identity, series_cache):
@@ -68,25 +119,20 @@ def media_target(owner, handler, candidate, subscriptions, identity, series_cach
         info = recognize_media(owner.chain, meta=ai_meta, mtype=ai_type, cache=True)
     if not info or not tmdb_id_of(info) or info.type != ai_type:
         raise NamingRejected("ai_identity_tmdb_unverified")
-    canonical_titles = {str(getattr(info, key, "") or "").strip().casefold()
-                        for key in ("title", "original_title", "en_title")}
-    supplied_titles = {identity["title"].strip().casefold(),
-                       identity["original_title"].strip().casefold()}
-    if not canonical_titles.intersection(supplied_titles):
-        raise NamingRejected("ai_identity_title_mismatch")
-    if str(getattr(info, "year", "") or "") != identity["year"]:
-        raise NamingRejected("ai_identity_year_mismatch")
-    meta, episode, season = ai_meta, ai_episode, ai_season
     if explicit_id and tmdb_id_of(info) != explicit_id:
-        return None
-    names = [getattr(info, key, None) for key in ("title", "original_title", "en_title")]
-    if not explicit_id and not any(exact_title(getattr(meta, key, None), names)
-                                   for key in ("name", "cn_name", "en_name")):
-        return None
-    year = str(getattr(meta, "year", None) or "").strip()
-    canonical_year = str(getattr(info, "year", None) or "").strip()
-    if year and year != canonical_year:
-        return None
+        raise NamingRejected("ai_identity_id_mismatch")
+    names = verified_titles(info)
+    supplied = (identity["title"], identity["original_title"])
+    if not any(exact_title(value, names) and title_key(value) in title_key(PurePosixPath(name).stem)
+               for value in supplied):
+        raise IdentityMismatch("ai_identity_title_mismatch", identity["original_title"],
+                               getattr(info, "original_title", None) or info.title)
+    canonical_year = str(getattr(info, "year", "") or "").strip()
+    year = identity["year"]
+    if year != canonical_year and not (ai_type == MediaType.MOVIE
+                                      and verified_movie_year(info, year, name, identity)):
+        raise IdentityMismatch("ai_identity_year_mismatch", year, canonical_year)
+    meta, episode, season = ai_meta, ai_episode, ai_season
     if info.type == MediaType.TV:
         if not episode or positive(getattr(meta, "end_episode", None)) not in (None, episode):
             return None
@@ -209,6 +255,7 @@ def run_inbox(owner):
         return {"status": "disabled"}
     if not sync_lock.acquire(blocking=False):
         return {"status": "busy"}
+    run_started = time.monotonic()
     scan_locked = False
     progress = None
     counts = {}
@@ -292,15 +339,16 @@ def run_inbox(owner):
                 scope = (provider.playback_binding, str(inbox), str(media), namer.prompt)
                 old = observations.get(drive)
                 interval = inbox_interval(config.get("auto_inbox_interval_minutes"))
-                if not old or len(old) != 4 or old[0] != scope:
-                    old = (scope, {}, set(), {})
+                if not old or len(old) != 5 or old[0] != scope:
+                    old = (scope, {}, set(), {}, {})
                 retryable = old[2]
                 now = time.monotonic()
                 ready, observed = observe(candidates, old[1], now, retryable=retryable,
                                           max_gap_seconds=max(1800, interval * 120 + 60))
                 retryable.intersection_update(observed)
                 cache = {fp: value for fp, value in old[3].items() if fp in observed}
-                observations[drive] = (scope, observed, retryable, cache)
+                failures = {fp: reason for fp, reason in old[4].items() if fp in observed}
+                observations[drive] = (scope, observed, retryable, cache, failures)
                 ready_keys = {c.fingerprint for c in ready}
                 stats.update(queued=len(ready), ai_requests=0, ai_cache_hits=0, ai_retries=0, batches=0)
                 stats["cooldown"] = 0
@@ -319,7 +367,10 @@ def run_inbox(owner):
                             reason = "等待文件稳定，需两次扫描间隔至少 5 分钟"
                         else:
                             stats["cooldown"] += 1
-                            reason = f"等待重试，约 {ceil(delay - (now - attempted))} 秒后可重试"
+                            remaining = ceil(delay - (now - attempted))
+                            reason = f"冷却剩余约 {remaining} 秒，到期后随下一轮扫描重试"
+                            if fp in failures:
+                                reason = f"上次失败：{failures[fp]}；{reason}"
                         progress.file("waiting_stable", source_parts(candidate), reason=reason)
                 series_cache = {}
                 next_move = 0.0
@@ -355,7 +406,9 @@ def run_inbox(owner):
                         break
                     stats["queued"] -= 1
                     try:
-                        observed[fp] = (previous[0], previous[1], time.monotonic())
+                        # Anchor recognition retries to the scheduled pass, not the end of AI latency.
+                        observed[fp] = (previous[0], previous[1], run_started)
+                        stage = "身份核验"
                         retryable.add(fp)
                         progress.file("recognizing", source)
                         if isinstance(identity, str):
@@ -364,9 +417,10 @@ def run_inbox(owner):
                         if not identified:
                             cache.pop(fp, None)
                             stats["unrecognized"] += 1
-                            progress.file("deferred", source, reason="媒体身份或订阅未匹配，下轮重试")
+                            failures[fp] = "媒体身份或订阅未匹配"
+                            progress.file("deferred", source, reason=failures[fp] + "，下轮重试")
                             continue
-                        retryable.discard(fp)
+                        stage = "生成目录和命名"
                         info, target, matched, season, episode = identified
                         from ...utils.cloud_routing import settings as cloud_route_settings
                         drive_routing = cloud_route_settings(config.get, drive)
@@ -378,11 +432,21 @@ def run_inbox(owner):
                             str(media), target, info, candidate.item.name, season, episode, **route_kwargs)
                         target_dir = root_path(target_dir)
                         team = str(getattr(MetaInfo(candidate.item.name), "resource_team", "") or "")
-                        target_name, decision = namer.name(candidate.item.name, info, season, episode, team, identity)
+                        # Retain a verified alternative edition title when it is present in the file
+                        # and the canonical English title is not (e.g. a re-cut).
+                        original = english_title(info)
+                        alternate = identity["original_title"]
+                        stem = title_key(PurePosixPath(candidate.item.name).stem)
+                        if (info.type == MediaType.MOVIE and original and title_key(original) not in stem
+                                and title_key(alternate) in stem and exact_title(alternate, verified_titles(info))
+                                and re.search(r"[A-Za-z]", alternate) and alternate.isascii()):
+                            original = next(v for v in verified_titles(info)
+                                            if v and title_key(v) == title_key(alternate))
+                        target_name, decision = namer.name(candidate.item.name, info, season, episode, team, identity, english=original)
                         cache[fp] = identity
                         stats["ai_named"] += int(decision == "ai_named")
                         genre = getattr(info, "genre_ids", None) or ()
-                        known = MediaName(str(info.title), english_title(info), str(info.year),
+                        known = MediaName(str(info.title), original, str(info.year),
                                           "tv" if episode else "movie", season, (episode,) if episode else (),
                                           any(str(x) == "16" for x in genre), (), team, str(tmdb_id_of(info)))
                         selected_recognizer = lambda _relative, _name, value=known: value
@@ -391,13 +455,29 @@ def run_inbox(owner):
                                       reason=decision)
                         if not target_dir.is_relative_to(media) or not safe_name(target_name):
                             raise InboxRejected("Invalid platform target")
+                        stage = "检查 STRM 目标"
                         account = account_root(local, drive, provider.playback_binding)
                         relative = target_dir.relative_to(media).parts
                         strm_path = account.joinpath(*relative, output_name(target_name))
-                        if strm_path.exists() or strm_path.is_symlink():
-                            raise InboxRejected("STRM destination exists")
-                        # Validate the source reference before any remote mutation.
-                        signed_reference(provider, reference, candidate.item, key, route, origin)
+                        parts = strm_path.relative_to(local).parts
+                        expected = signed_reference(provider, reference, candidate.item, key, route, origin)
+
+                        def lookup(code):
+                            if drive == "115" and reference.proxy_identifier == "pickcode":
+                                try:
+                                    query = provider.require(CloudDriveCapability.FILE_QUERY)
+                                    return query.inspect_pickcode(code)
+                                except Exception:
+                                    pass
+                            return "unknown", None
+
+                        def check_target(item):
+                            nonlocal mode, payload
+                            if signed_reference(provider, reference, item, key, route, origin) != expected:
+                                raise InboxRejected("Source changed")
+                            mode, payload = inspect_target(local, parts, expected, provider, key, route, item, lookup)
+
+                        mode, payload = "new", None
                         delay = next_move - time.monotonic()
                         if delay > 0:
                             stop.wait(delay)
@@ -407,17 +487,27 @@ def run_inbox(owner):
                                 stats["queued"] += 1
                                 break
                             next_move = time.monotonic() + MOVE_INTERVAL
+                            stage = "网盘移库"
+                            retryable.discard(fp)
+                            observed[fp] = (previous[0], previous[1], time.monotonic())
                             moved = move_verified(reader, mutation, candidate, inbox, media,
-                                                 target_dir, target_name, current)
+                                                 target_dir, target_name, current, before_move=check_target)
                             cache.pop(fp, None)
+                            failures.pop(fp, None)
+                            stage = "写入 STRM"
                             stats["moved"] += 1
                             value = signed_reference(provider, reference, moved, key, route, origin)
                             name_observations = {}
                             inventory_rows = []
-                            strm_path, outcome = write_managed(local, provider, key, route,
-                                relative, moved, value, current=current, recognize=selected_recognizer,
-                                cloud_root=str(media), record_metadata=name_observations.__setitem__,
-                                record_inventory=inventory_rows.append, preserve_source_name=True)
+                            if mode != "new" and (moved.name != target_name or value != expected):
+                                raise InboxRejected("Playback changed")
+                            with repair_target(local, parts, mode, payload, current):
+                                strm_path, outcome = write_managed(local, provider, key, route,
+                                    relative, moved, value, current=current, recognize=selected_recognizer,
+                                    cloud_root=str(media), record_metadata=name_observations.__setitem__,
+                                    record_inventory=inventory_rows.append, preserve_source_name=True)
+                                if mode == "stale" and outcome == "created":
+                                    outcome = "updated"
                         progress.file("moved", source, (DRIVE_NAMES[drive], *relative, moved.name))
                         try:
                             removed_dirs = cleanup_empty_parents(
@@ -435,7 +525,10 @@ def run_inbox(owner):
                         if not strm_path or outcome not in {"created", "updated", "unchanged"}:
                             raise InboxRejected("STRM conflict after confirmed move")
                         progress.file(outcome, tuple(strm_path.relative_to(local).parts))
-                        if outcome in {"created", "updated"}:
+                        if mode != "new":
+                            progress.message(f"{drive}：" + ("已核验并复用原 STRM" if mode == "reuse"
+                                                            else "已重建失效 STRM，原件已隔离"))
+                        if outcome in {"created", "updated"} or mode == "reuse":
                             stats["strm_created"] += int(outcome == "created")
                             stats["strm_updated"] += int(outcome == "updated")
                             created += 1
@@ -470,6 +563,8 @@ def run_inbox(owner):
                         stats["review"] += 1
                         stats["ai_deferred"] += 1
                         reason = {
+                            "unverified_title": "缺少已核验的片名、原名或年份",
+                            "ai_identity_id_mismatch": "文件标注的 TMDB ID 与识别结果不一致",
                             "invalid_ai_identity": "AI 返回缺项、重复编号或身份不完整",
                             "ai_episode_unverified": "AI 季集与文件名不符或未确认",
                             "ai_source_mismatch": "AI 片名与原文件不符",
@@ -480,10 +575,35 @@ def run_inbox(owner):
                             "ai_identity_unavailable": "AI 身份提取失败",
                             "ai_unavailable": "AI 服务暂不可用",
                         }.get(str(error), str(error))
+                        if isinstance(error, IdentityMismatch):
+                            reason += "，" + error.comparison
+                        failures[fp] = reason
                         progress.file("deferred", source, reason=reason + "，下轮重试")
                     except Exception as error:
                         stats["review"] += 1
-                        progress.file("deferred", source, reason=type(error).__name__)
+                        detail = {
+                            "STRM destination exists": "同名 STRM 指向其他有效文件，保留双方",
+                            "Duplicate content": "不同文件的 SHA1 和大小相同，保留双方，请检查重复副本",
+                            "Unverified STRM": "STRM 签名、账号或路径无法核验，未覆盖",
+                            "Unsafe STRM target": "STRM 目标不是可安全读取的普通文件",
+                            "Incompatible STRM": "STRM 播放格式不一致",
+                            "Unconfirmed STRM": "同名 STRM 指向其他文件，无法确认是否失效，未覆盖",
+                            "Multiple STRM references": "同一文件已有多条 STRM，请复核",
+                            "STRM changed": "STRM 已变化，停止写入",
+                            "Playback changed": "移库后名称或播放标识变化，原 STRM 已保留",
+                            "STRM conflict after confirmed move": "网盘移库已完成，STRM 写入冲突，请复核索引",
+                            "Source changed": "网盘源文件已变化",
+                            "Source rename conflict": "转存目录存在同名文件",
+                            "Destination conflict": "网盘目标已有同名文件",
+                            "Destination identity conflict": "网盘目标文件身份冲突",
+                            "Move not confirmed; review required": "网盘未确认移动结果",
+                            "Directory lookup incomplete": "无法确认网盘目录",
+                            "Directory listing incomplete": "网盘文件列表不完整",
+                            "Invalid platform target": "目标路径或文件名不合法",
+                            "Unsafe target path": "网盘目标路径不安全",
+                        }.get(str(error)) if isinstance(error, InboxRejected) else None
+                        failures[fp] = f"{stage}：{detail or type(error).__name__}"
+                        progress.file("deferred", source, reason=failures[fp])
                         logger.warning(f"Inbox item deferred: {drive} ({type(error).__name__})")
                 interrupted = stats["queued"] and not available()
                 if stats["queued"]:

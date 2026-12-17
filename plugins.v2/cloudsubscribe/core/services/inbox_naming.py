@@ -168,8 +168,8 @@ class InboxNamer:
         return results
 
     @staticmethod
-    def name(source, info, season, episode, team, result):
-        prefix = identity_prefix(info.title, english_title(info), info.year, season, episode)
+    def name(source, info, season, episode, team, result, english=None):
+        prefix = identity_prefix(info.title, english or english_title(info), info.year, season, episode)
         if is_standard(source, prefix):
             return source, "already_standard"
         choices = {key: result[key] for key in ("tags", "notes")}

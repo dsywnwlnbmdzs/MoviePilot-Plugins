@@ -20,6 +20,7 @@ class MediaType(Enum):
 class Cap:
     DIRECTORY_READ='reader'
     FILE_MUTATION='mutation'
+    FILE_QUERY='query'
     PLAYBACK_REFERENCE='reference'
     OFFLINE_TASKS='offline'
 
@@ -63,8 +64,7 @@ def fixture(monkeypatch,tmp_path):
     module(monkeypatch,'fixture.utils.account_strm',DRIVE_NAMES={'115':'Drive-115','quark':'Drive-Quark'},account_root=lambda r,d,b:r/('Drive-115' if d=='115' else 'Drive-Quark'),enabled=lambda:True,sign_path=lambda k,r,d,b,f,**kw:f'/{r}/{d}/{b}/{f}',playback_origin=lambda base,port:base)
     module(monkeypatch,'fixture.utils.strm',StrmGenerator=NS(with_port=lambda base,port:base,proxy_route_segment=lambda route:route))
     sys.modules['fixture.core.services'].__path__ = [str(ROOT / 'core/services')]
-    module(monkeypatch, 'fixture.core.services.strm_naming', Recognizer=None,
-           english_title=lambda info:info.original_title)
+    monkeypatch.setitem(sys.modules, "fixture.core.services.strm_naming", load_module("core.services.strm_naming"))
     for name in ('bt_naming', 'scan_lifecycle', 'cloud_routing'):
         monkeypatch.setitem(sys.modules, 'fixture.utils.' + name, load_module('utils.' + name))
     smart = load_module('utils.smart_strm')
@@ -560,3 +560,235 @@ def test_moves_are_paced_and_interruptible(fixture, monkeypatch):
     stats = s.run_inbox(owner)["drives"]["115"]
     assert waits == [0.25]
     assert stats["queued"] == 2 and stats["moved"] == 1
+
+
+@pytest.mark.parametrize("title, original, year, canonical, release", [
+    ("1917", "1917", "2019", "2019", None),
+    ("逃出白垩纪", "65", "2023", "2023", None),
+    ("斯巴达300勇士", "300", "2006", "2007", "2006-12-09"),
+    ("星之彩", "Color Out of Space", "2019", "2020", "2019-09-07"),
+    ("疾速备战", "John Wick Chapter 3 Parabellum", "2019", "2019", None),
+    ("教父终章", "The Godfather Coda The Death of Michael Corleone", "1990", "1990", None),
+])
+def test_verified_iso_titles_and_release_evidence(fixture, monkeypatch, tmp_path, title, original, year, canonical, release):
+    s, owner, readers, mutations, _, _, now = fixture
+    readers["quark"].files["/in"].clear()
+    filename = f"{title + '.' if title != original else ''}{original.replace(' ', '.')}.{year}.2160p.HEVC.iso"
+    readers["115"].files["/in"][0].name = filename
+    owner._sync_handler.build_transient_media_target = lambda payload, episodes=None: payload
+    def request(rows, system):
+        return json.dumps([dict(id=0, title=title, original_title=original, year=year, media_type="movie",
+                                season=None, episode=None, tags=["2160p", "HEVC"], notes=[])])
+    monkeypatch.setattr(s.InboxNamer, "_request", staticmethod(request))
+    movie = NS(tmdb_id=12345, title=title, original_title=original, type=MediaType.MOVIE, year=canonical,
+               tmdb_info={"release_dates": {"results": [{"release_dates": [{"release_date": release}]}]}})
+    if title == "疾速备战":
+        movie.title = "疾速追杀3"
+        movie.original_title = "John Wick: Chapter 3 – Parabellum"
+    if title == "教父终章":
+        movie.title, movie.original_title = "教父3", "The Godfather Part III"
+        movie.names = [original]
+    monkeypatch.setattr(s, "recognize_media", lambda *args, **kw: movie)
+    s.run_inbox(owner)
+    now[0] += 300
+    result = s.run_inbox(owner)
+    assert result["drives"]["115"]["moved"] == 1, result["events"]
+    output = mutations["115"].calls[0][-1]
+    assert canonical in output and output.endswith(".iso")
+    if title == "教父终章":
+        assert "Coda" in output
+    if original.isdigit():
+        assert original in output and not output.startswith("1917.1917.")
+    assert len(list(tmp_path.rglob("*.iso.strm"))) == 1
+
+
+def test_retry_clock_excludes_ai_latency_and_preserves_previous_reason(fixture, monkeypatch):
+    s, owner, readers, mutations, _, _, now = fixture
+    episodes(readers, 1)
+    calls = []
+    def request(rows, system):
+        calls.append(now[0])
+        now[0] += 7
+        return json.dumps([dict(tv_result(rows[0]), year="2023")])
+    monkeypatch.setattr(s.InboxNamer, "_request", staticmethod(request))
+    s.run_inbox(owner)
+    now[0] += 300
+    failed = s.run_inbox(owner)
+    assert failed["drives"]["115"]["ai_deferred"] == 1
+    now[0] += 100
+    waiting = s.run_inbox(owner)
+    assert any("上次失败" in e.get("reason", "") and "2023" in e["reason"] and "2024" in e["reason"]
+               for e in waiting["events"])
+    now[0] += 193
+    assert s.run_inbox(owner)["drives"]["115"]["ai_requests"] == 1
+    assert len(calls) == 2 and not mutations["115"].calls
+
+
+def test_move_failure_reason_retained_during_hour_guard(fixture):
+    s, owner, readers, mutations, _, _, now = fixture
+    episodes(readers, 1)
+    mutations["115"].fault = "noop"
+    s.run_inbox(owner)
+    now[0] += 300
+    failed = s.run_inbox(owner)
+    assert any("网盘未确认移动结果" in e.get("reason", "") for e in failed["events"])
+    now[0] += 900
+    waiting = s.run_inbox(owner)
+    assert any("网盘未确认移动结果" in e.get("reason", "") and "2700" in e["reason"] for e in waiting["events"])
+    assert len(mutations["115"].calls) == 1
+
+
+def test_adjacent_year_needs_dated_release_and_source_evidence(fixture):
+    s = fixture[0]
+    info = NS(title="星之彩", original_title="Color Out of Space", year="2020", release_dates=[])
+    source = "星之彩.Color.Out.of.Space.2019.2160p.iso"
+    identity = dict(title=info.title, original_title=info.original_title)
+    assert not s.verified_movie_year(info, "2019", source, identity)
+    info.release_dates = [{"date": "2019-09-07"}]
+    assert s.verified_movie_year(info, "2019", source, identity)
+    assert not s.verified_movie_year(info, "2019", "Other.2019.iso", identity)
+    info.year = "1990"
+    assert not s.verified_movie_year(info, "2019", source, identity)
+
+
+@pytest.mark.parametrize("case,reason", [
+    ("reuse", None), ("deleted", None), ("other", "其他有效文件"),
+    ("duplicate", "SHA1"), ("timeout", "无法确认是否失效"), ("unknown", "无法确认是否失效"),
+    ("wrong_account", "签名"), ("invalid", "签名"), ("symlink", "普通文件"),
+    ("remote_copy", "SHA1"), ("remote_conflict", "网盘目标已有同名文件"),
+    ("duplicate_pointer", "多条 STRM"), ("changed", "STRM 已变化"),
+])
+def test_restore_existing_iso_by_signed_pickcode(fixture, monkeypatch, tmp_path, case, reason):
+    s, owner, readers, mutations, notices, _, now = fixture
+    account = load_module("utils.account_strm")
+    smart = load_module("utils.smart_strm")
+    monkeypatch.setattr(s, "sign_path", account.sign_path)
+    monkeypatch.setattr(s, "write_managed", smart.write_managed)
+    series, film = "极限特工（系列）", "极限特工3：终极回归 (2017)"
+    filename = "极限特工3.终极回归.xXx.Return.of.Xander.Cage.2017.2160p-[SGNB.次国.简繁英.菜修].iso"
+    src = f"/in/{series}/{film}"
+    dest = f"/media/电影/{series}/{film}"
+    reader = readers["115"]
+    readers["quark"].files["/in"].clear()
+    item = File("11", filename, sha1="a" * 40)
+    reader.files = {"/in": [File("2", series, is_directory=True)],
+                    f"/in/{series}": [File("3", film, is_directory=True)], src: [item], dest: []}
+    reader.ids = {"/in": "1", f"/in/{series}": "2", src: "3", dest: "4"}
+    if case.startswith("remote_"):
+        reader.files[dest].append(File("99", filename, sha1=("a" if case == "remote_copy" else "b") * 40))
+    provider = owner._drive_manager.registry["115"]
+    provider.playback_binding = tag = "a" * 32
+    key = owner._scoped_strm_key
+    origin = owner._applied_config["strm_base_url"]
+    def link(code, binding=tag):
+        return origin + account.sign_path(key, "d", "115", binding, code, iso=True)
+    expected = link("current")
+    prior = link("old") if case in {"deleted", "other", "duplicate", "timeout", "unknown"} else expected
+    if case == "wrong_account":
+        prior = link("current", "b" * 32)
+    if case == "invalid":
+        prior = prior.replace("/current/", "/tampered/")
+    path = tmp_path / "Drive-115" / "电影" / series / film / (filename + ".strm")
+    path.parent.mkdir(parents=True)
+    if case == "symlink":
+        real = tmp_path / "other"
+        real.write_text(prior)
+        path.symlink_to(real)
+    else:
+        path.write_text(prior)
+    if case == "duplicate_pointer":
+        (path.parent / "another.strm").write_text(prior)
+    old_inode = path.stat().st_ino
+    calls = []
+    def inspect(code):
+        calls.append(code)
+        if case == "timeout":
+            raise TimeoutError
+        if case in ("deleted", "unknown"):
+            return case, None
+        return "live", File("98", filename, sha1=("a" if case == "duplicate" else "b") * 40)
+    reference = NS(proxy_identifier="pickcode", reference_values=lambda f: {"pickcode": "current"})
+    caps = {Cap.DIRECTORY_READ: reader, Cap.FILE_MUTATION: mutations["115"],
+            Cap.PLAYBACK_REFERENCE: reference, Cap.FILE_QUERY: NS(inspect_pickcode=inspect)}
+    provider.require = caps.__getitem__
+    def move(file, target, name):
+        mutations["115"].calls.append((file.id, target, name))
+        reader.files[src].remove(file)
+        reader.files[target].append(file)
+        if case == "changed":
+            path.write_text("external change")
+        return file
+    mutations["115"].move_file = move
+    owner._sync_handler.build_transient_media_target = lambda payload, episodes=None: payload
+    owner._sync_handler._platform_target = lambda *args: (dest, filename)
+    movie = NS(type=MediaType.MOVIE, title="极限特工3：终极回归", original_title="xXx: Return of Xander Cage",
+               year="2017", tmdb_id=991)
+    monkeypatch.setattr(s, "recognize_media", lambda *a, **kw: movie)
+    monkeypatch.setattr(s.InboxNamer, "_request", staticmethod(lambda rows, system: json.dumps([
+        dict(id=0, title=movie.title, original_title=movie.original_title, year="2017", media_type="movie",
+             season=None, episode=None, tags=list(rows[0]["tags"]), notes=list(rows[0]["notes"]))])))
+    inventory = []
+    monkeypatch.setattr(s, "episode_inventory", lambda *args, **kwargs: NS(save=inventory.extend))
+    s.run_inbox(owner)
+    now[0] += 300
+    result = s.run_inbox(owner)
+    stats = result["drives"]["115"]
+    if reason:
+        assert any(reason in e.get("reason", "") for e in result["events"]), result["events"]
+        assert not notices and not inventory
+        if case == "changed":
+            assert path.read_text() == "external change"
+        else:
+            assert not mutations["115"].calls and reader.files[src] == [item]
+            assert path.read_text() == prior
+        return
+    assert stats["moved"] == len(notices) == len(inventory) == 1, result["events"]
+    assert mutations["115"].calls == [("11", dest, filename)]
+    assert inventory[0][0] == path.read_text() == expected
+    assert len(list(tmp_path.rglob("*.strm"))) == 1
+    if case == "reuse":
+        assert path.stat().st_ino == old_inode and not calls
+    else:
+        assert calls == ["old"] and next(path.parent.glob("*.removed")).read_text() == prior
+
+
+def test_p115_inspection_requires_explicit_matching_deletion(monkeypatch):
+    for name in ("fixture", "fixture.drive", "fixture.drive.p115", "app", "app.core"):
+        module(monkeypatch, name)
+    module(monkeypatch, "app.core.cache", TTLCache=object)
+    module(monkeypatch, "app.log", logger=NS())
+    module(monkeypatch, "fixture.drive.common", create_directory_cache=None, normalize_path=None, safe_int=int)
+    module(monkeypatch, "fixture.core", OwnerDelegator=object)
+    module(monkeypatch, "fixture.core.cloud", CloudFile=NS, DirectoryListing=NS, DirectoryLookup=NS, native_dict=dict)
+    module(monkeypatch, "fixture.core.transfer", HttpFileDownloadService=None)
+    path = ROOT / "drive/p115/files.py"
+    spec = importlib.util.spec_from_file_location("fixture.drive.p115.files", path)
+    files = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, files)
+    spec.loader.exec_module(files)
+    row = dict(fid="33", pc="old", aid=1, n="film.iso", s=100, sha="a"*40)
+    response = {"state": True, "data": [row]}
+    manager = NS(client=NS(to_id=lambda code: 33, fs_file=lambda fid: response),
+                 rate_limiter=NS(call=lambda fn, fid: fn(fid)))
+    query = files.P115FileQuery(manager)
+    status, item = query.inspect_pickcode("old")
+    assert status == "live" and item.sha1 == "a"*40
+    row["aid"] = 120
+    assert query.inspect_pickcode("old") == ("deleted", None)
+    assert query.inspect_pickcode("other") == ("unknown", None)
+    row["fid"] = "45"
+    assert query.inspect_pickcode("old") == ("unknown", None)
+    response["data"] = []
+    assert query.inspect_pickcode("old") == ("unknown", None)
+    response.update(state=False, errno=20018)
+    assert query.inspect_pickcode("old") == ("unknown", None)
+
+
+def test_stale_pointer_rollback_on_write_error(tmp_path):
+    path = tmp_path / "file.iso.strm"
+    path.write_bytes(b"previous")
+    with pytest.raises(OSError):
+        with scoped_inbox.repair_target(tmp_path, (path.name,), "stale", b"previous", lambda: True):
+            assert not path.exists()
+            raise OSError("write failed")
+    assert path.read_bytes() == b"previous"
