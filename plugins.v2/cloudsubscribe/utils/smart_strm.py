@@ -122,16 +122,16 @@ def smart_path(relative, filename, media):
     prefix = dotted(english)
     if not title or not prefix or not re.fullmatch(r"(?:18|19|20|21)\d{2}", year):
         return None
-    # Do not turn an already organized cloud movie into a second, English-only path.
-    if media.kind == "movie" and len(relative) >= 2 and relative[0] == "电影":
-        cn = numbered_title(media.title, filename)
-        folder_name = re.sub(r"\s*[:：]\s*", "：", cn) + f" ({year})"
-        if relative[-1] == folder_name and all(safe_name(p) for p in relative):
+    # Preserve the cloud BT name and the actual routed folder for verified transfers.
+    if relative and all(safe_name(p) for p in relative):
+        cn = numbered_title(media.title, filename) if media.kind == "movie" else media.title
+        if media.kind == "movie" or (len(media.episodes) == 1 and media.season is not None):
             try:
-                canonical = identity_prefix(cn, media.english, year)
+                canonical = identity_prefix(cn, media.english, year, media.season, 
+                                            media.episodes[0] if media.kind == "tv" else None)
             except NamingRejected:
-                return None
-            if is_standard(filename, canonical):
+                canonical = None
+            if canonical and is_standard(filename, canonical):
                 return (*relative, output_name(filename))
     folder = (title + " " + english if title_key(title) != title_key(english) else english) + f" ({year})"
     group = list(relative)

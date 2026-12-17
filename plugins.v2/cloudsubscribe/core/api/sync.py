@@ -411,6 +411,9 @@ class SyncApi(OwnerDelegator):
                     return {"success": False, "message": "请选择订阅或有效的 TMDB 媒体"}
                 resolved = self._resolve_manual_media_by_identity(raw_media, media_type)
                 if resolved is None:
+                    from ..services.inbox_naming import manual_identity
+                    resolved = manual_identity(self, raw_media, media_type)
+                if resolved is None:
                     return {"success": False, "message": "请选择订阅或有效的 TMDB 媒体"}
                 canonical_media, media_type = resolved
                 tmdb_id = int(tmdb_id_of(canonical_media) or 0)

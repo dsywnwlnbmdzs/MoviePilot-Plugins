@@ -138,6 +138,8 @@ class PtUpgradeService(OwnerDelegator):
             season,
             episode,
         )
+        from ...core.services.inbox_naming import transfer_name
+        target_name = transfer_name(self, mediainfo, local_path.name, target_name, season, episode)
         return (
             season, episode, target_dir, target_name, old_file,
             cloud_dir if old_file else "", new_score, reason,
@@ -171,6 +173,8 @@ class PtUpgradeService(OwnerDelegator):
         target_dir, target_name = self._platform_target(
             self._CLOUD_MEDIA_ROOT, subscribe, mediainfo, local_path.name
         )
+        from ...core.services.inbox_naming import transfer_name
+        target_name = transfer_name(self, mediainfo, local_path.name, target_name)
         return (
             None, None, target_dir, target_name, old_file,
             existing[0] if existing else "", new_score, reason,

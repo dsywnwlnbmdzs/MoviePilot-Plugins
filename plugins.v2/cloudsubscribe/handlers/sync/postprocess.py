@@ -1669,6 +1669,9 @@ class PostprocessService(OwnerDelegator):
             source_suffix = Path(staging_name).suffix
             if source_suffix and not dyn_name.endswith(source_suffix):
                 dyn_name = f"{Path(dyn_name).stem}{source_suffix}"
+            from ...core.services.inbox_naming import transfer_name
+            ep = target_episodes[0] if len(target_episodes) == 1 else item.get("episode")
+            dyn_name = transfer_name(self, calc_media, staging_name, dyn_name, season_val, ep)
             item["file_name"] = dyn_name
             return dyn_name
         except Exception as dyn_err:
@@ -2436,6 +2439,10 @@ class PostprocessService(OwnerDelegator):
         resource = item.get("resource") or {}
         share_url = str(item.get("share_url") or "")
         upgrade_baseline = item.get("upgrade_baseline") or {}
+        from ...core.services.inbox_naming import transfer_names
+        sources = [(ep, file.get("name"), max(1, int(season or 1)) if ep else None, ep)
+                   for ep, file, _score in matched]
+        bt_names = transfer_names(self, mediainfo, sources) if ctx.organize_enabled else {}
         for episode, source_file, current_score in matched:
             source_name = str(source_file.get("name") or "")
             baseline_key = str(episode) if episode else "movie"
@@ -2461,6 +2468,7 @@ class PostprocessService(OwnerDelegator):
                 season=max(1, int(season or 1)) if episode else None,
                 episode=episode,
             )
+            target_name = bt_names.get(episode, target_name)
             source_suffix = Path(source_name).suffix
             if source_suffix and not target_name.endswith(source_suffix):
                 target_name = f"{Path(target_name).stem}{source_suffix}"

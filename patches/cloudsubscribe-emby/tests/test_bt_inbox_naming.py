@@ -74,8 +74,9 @@ def test_custom_inbox_prompt_does_not_override_source_validation():
                   {"tags": ["2160p", "HEVC"], "notes": ["第1部"]})
 
 
-def test_short_prompt_and_deterministic_editions():
-    assert len(bt.DEFAULT_INBOX_PROMPT) < 220
+def test_balanced_prompt_and_deterministic_editions():
+    assert 350 <= len(bt.DEFAULT_INBOX_PROMPT) <= 750
+    assert all(word in bt.DEFAULT_INBOX_PROMPT for word in ("公映次国", "TrueHD.7.1.Atmos", "2in1", "Disc1", "SGNB@CHDBits", "花絮"))
     title = bt.numbered_title("阿凡达：水之道", "阿凡达.2.水之道.Avatar.2022.iso")
     assert title == "阿凡达2：水之道"
     assert bt.numbered_title("阿凡达：水之道", "001.阿凡达.水之道.iso") == "阿凡达：水之道"
@@ -101,3 +102,106 @@ def test_movie_template_and_strm_preserve_organized_names():
     relative = ("电影", "漫威（系列）", "蜘蛛侠（系列）", "蜘蛛侠：纵横宇宙 (2023)")
     source = "蜘蛛侠.纵横宇宙.Spider-Man.Across.the.Spider-Verse.2023.V1.Disc1-[SGNB.次国].iso"
     assert smart.smart_path(relative, source, media) == (*relative, source + ".strm")
+
+
+def _transfer_fixture():
+    from contextlib import contextmanager
+    from types import SimpleNamespace as NS
+    from unittest.mock import Mock, patch
+    import sys
+    from isolated_package import PACKAGE
+
+    @contextmanager
+    def fixture():
+        logger = Mock()
+        media_type = NS(TV="tv", MOVIE="movie")
+        plugin = NS(_applied_config={"auto_inbox_ai_prompt": "优先保留导评"})
+        owner = NS(_plugin=plugin, _organize_after_transfer=True)
+        media = NS(tmdb_id=12, title="示例", original_title="Example", year="2024", type="tv")
+        with patch.dict(sys.modules, {
+            "app.log": NS(logger=logger), "app.schemas.types": NS(MediaType=media_type),
+            "app.core.metainfo": NS(MetaInfo=lambda name: NS(resource_team="")),
+            PACKAGE + ".core.media": NS(tmdb_id_of=lambda m: m.tmdb_id, recognize_media=Mock()),
+        }):
+            yield load_module("core.services.inbox_naming"), owner, media, logger
+    return fixture()
+
+
+def test_confirmed_transfer_matches_inbox_reversed_batch_and_strm():
+    from unittest.mock import patch
+    import json
+    with _transfer_fixture() as (ai, owner, media, logger):
+        batches = []
+        def request(rows, system):
+            assert "优先保留导评" in system and "身份、年份和季集已锁定" in system
+            assert all(set(row) == {"id", "filename", "tags", "notes"} for row in rows)
+            batches.append(len(rows))
+            return json.dumps([dict(id=r["id"], tags=list(r["tags"]), notes=list(r["notes"]))
+                               for r in reversed(rows)])
+        files = [(i, f"Example.S01E{i:02d}.{'1080p' if i % 2 else '2160p'}.导评.mkv", 1, i)
+                 for i in range(1, 42)]
+        with patch.object(ai.InboxNamer, "_request", staticmethod(request)):
+            names = ai.transfer_names(owner, media, files)
+        assert batches == [20, 20, 1]
+        smart = load_module("utils.smart_strm")
+        for ep, source, season, _ in files:
+            resolution = "1080p" if ep % 2 else "2160p"
+            expected, _ = ai.InboxNamer.name(source, media, season, ep, "",
+                                             dict(tags=[resolution], notes=["导评"]))
+            assert names[ep] == expected == f"示例.Example.2024.S01E{ep:02d}.{resolution}-[导评].mkv"
+            relative = ("电视剧", "示例 (2024)", "Season 1")
+            known = smart.MediaName("示例", "Example", "2024", "tv", 1, (ep,))
+            assert smart.smart_path(relative, expected, known) == (*relative, smart.output_name(expected))
+
+
+def test_confirmed_movie_keeps_verified_fields_and_rejects_injection():
+    from unittest.mock import patch
+    import json
+    with _transfer_fixture() as (ai, owner, media, logger):
+        media.type = "movie"
+        source = "Movie.2024.2160p.V1.Disc2.次国.iso"
+        choice = dict(id=0, tags=["2160p"], notes=["次国"])
+        def run(result):
+            with patch.object(ai.InboxNamer, "_request", return_value=json.dumps([result])):
+                return ai.transfer_name(owner, media, source, "fallback.iso")
+        expected = ai.InboxNamer.name(source, media, None, None, "", choice)[0]
+        assert run(choice) == expected == "示例.Example.2024.V1.2160p.Disc2-[次国].iso"
+        assert run(dict(choice, title="替换", year="1990")) == "fallback.iso"
+        assert run(dict(choice, tags=["HEVC"])) == "fallback.iso"
+        with patch.object(ai.InboxNamer, "_request", side_effect=RuntimeError) as request:
+            assert ai.transfer_name(owner, media, source, "mp.iso") == "mp.iso"
+            assert request.call_count == 1
+            assert ai.transfer_name(owner, media, expected, "other") == expected
+            for unsafe in ("https://example.test/secret.iso", "file?token=secret.iso", "/path/a.iso"):
+                assert ai.transfer_name(owner, media, unsafe, "mp.iso") == "mp.iso"
+            owner._organize_after_transfer = False
+            assert ai.transfer_name(owner, media, source, "mp.iso") == "mp.iso"
+            assert request.call_count == 1
+
+
+def test_transfer_partial_retry_is_scoped_to_failed_id():
+    from unittest.mock import patch
+    import json
+    with _transfer_fixture() as (ai, owner, media, logger):
+        calls = []
+        def request(rows, system):
+            calls.append([r["id"] for r in rows])
+            return json.dumps([dict(id=r["id"], tags=["1080p"], notes=[]) for r in rows
+                               if len(rows) == 1 or r["id"] == 0])
+        with patch.object(ai.InboxNamer, "_request", staticmethod(request)):
+            result = ai.transfer_names(owner, media, [(ep, f"E{ep}.1080p.mkv", 1, ep) for ep in (1, 2)])
+        assert calls == [[0, 1], [1]]
+        assert len(result) == 2
+
+
+def test_shared_transfer_preserves_verified_edition_only():
+    from unittest.mock import patch
+    with _transfer_fixture() as (ai, owner, media, logger):
+        media.type = "movie"
+        media.names = ["Example Coda", "Another Edition"]
+        media.original_title = "Original Film"
+        source = "Example.Coda.2024.2160p.iso"
+        assert ai.edition_english(media, "NotExample.Coda.2024.iso", None) == "Original Film"
+        assert ai.edition_english(media, source, 1) == "Original Film"
+        with patch.object(ai.InboxNamer, "_request", return_value='[{"id":0,"tags":["2160p"],"notes":[]}]'):
+            assert ai.transfer_name(owner, media, source, "fallback.iso") == "示例.Example.Coda.2024.2160p.iso"

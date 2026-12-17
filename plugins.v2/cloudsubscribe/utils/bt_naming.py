@@ -58,9 +58,20 @@ GROUPS = ("SGNB", "CHDBits", "HDSky", "FRDS", "MTeam", "CMCT", "OurBits", "HDS",
 
 MAX_INBOX_PROMPT_CHARS = 6000
 
-DEFAULT_INBOX_PROMPT = "逐片核对原名，保留数字片名、正式副标题、续集编号和英文连字符，如 Spider-Man.Across.the.Spider-Verse。仅选本文件有依据的版本、分碟、来源、画质、编码、动态范围和主音轨。附加国配、字幕、导评、花絮、菜修放入备注，去除同义重复。仅明确写出“第280部”等才保留作品编号，001不是第1部。勿根据 ISO、容量或同目录文件推测。"
+DEFAULT_INBOX_PROMPT = """你是 BT 影视命名助手。逐个分析原名，同目录只作参考，不跨文件借用片名、季集或技术参数。
+
+身份：保留正式中英文片名、数字片名、副标题和有依据的续集编号。1917、2012、007 可能是片名，终结者2018 的 2018 属于标题。保留英文连字符与所有格，如 Spider-Man.Across.the.Spider-Verse。不用拼音代替英文。已确认的身份、年份和季集不可修改。
+
+版本：保留有依据的 V1/V2、Disc1/Disc2、IMAX、重剪版和导演剪辑版等区别。剧场版与加长版同盘优先选择 2in1 和剧场加长。保留明确的原盘来源、分辨率、编码、动态范围、主音轨及声道。DV 与 HDR 可共存。不根据 ISO、容量或同系列其他文件补参数。
+
+备注：附加国语放在备注，不能替代主音轨。例如原声 TrueHD.7.1.Atmos 加公映国语次世代，主音轨仍为原声，备注选公映次国。双次国、全景国、临境国、台配、粤语按实际保留。简繁英、简繁双语、导评、短片、花絮、菜修等优先用准确简称，合并同义项。含花絮或菜单修改不代表文件是花絮。
+
+制作组：SGNB@CHDBits 优先保留 SGNB。仅原名明确写有“第280部”等才保留作品编号，001不是第1部。忽略排序号、站点编号、容量及广告。只从本项证据中选择，不生成完整文件名或路径。"""
 # Recognize the exact previously shipped default without replacing custom text.
 _PREVIOUS_DEFAULT_SHA256 = "e1d0d6ba94fae55985e27a1dafc4806724d11c7956a334d1be1dafe863e0925e"
+
+
+_SHORT_DEFAULT_SHA256 = "a8c674eca0ab3701a64653647874496943a5b2d1468ac248ba6e7dfc01920016"
 
 
 def normalize_inbox_prompt(value):
@@ -70,7 +81,8 @@ def normalize_inbox_prompt(value):
     if not isinstance(value, str):
         raise ValueError("AI 媒体命名 Prompt 必须是文本")
     value = value.strip()
-    if not value or hashlib.sha256(value.replace("\r\n", "\n").encode()).hexdigest() == _PREVIOUS_DEFAULT_SHA256:
+    if not value or hashlib.sha256(value.replace("\r\n", "\n").encode()).hexdigest() in {
+            _PREVIOUS_DEFAULT_SHA256, _SHORT_DEFAULT_SHA256}:
         return DEFAULT_INBOX_PROMPT
     if len(value) > MAX_INBOX_PROMPT_CHARS:
         raise ValueError("AI 媒体命名 Prompt 最多 6000 字符")
