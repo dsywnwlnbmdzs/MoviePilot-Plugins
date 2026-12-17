@@ -36,9 +36,9 @@ def test_catalog_hides_signed_links_and_keeps_real_fields(data, wrap):
     item = {'Id':'1','Name':'Movie','Path':path,'MediaSources':[real,other]}
     payload=wrap(item)
     assert rewrite(payload,data)
-    assert real['Name']=='115 | Movie.4K.mkv' and real['Path']=='/strm/Drive-115/Movie.4K.mkv'
-    assert other['Name']=='\u5938\u514b | Movie.1080p.mp4'
-    assert other['Path']=='/strm/Drive-Quark/Movie.1080p.mp4'
+    assert real['Name']=='Drive-115 - Movie.4K.mkv' and real['Path']=='Drive-115 - Movie.4K.mkv'
+    assert other['Name']=='Drive-Quark - Movie.1080p.mp4'
+    assert other['Path']=='Drive-Quark - Movie.1080p.mp4'
     assert real['Container']=='mkv' and real['Bitrate']==123 and real['MediaStreams'][0]['Width']==3840
     assert real['SupportsDirectPlay'] is False and real['SupportsDirectStream'] is True
     assert real['DirectStreamUrl']=='/Videos/1/stream?Static=true'
@@ -58,7 +58,7 @@ def test_missing_index_uses_real_local_strm_name_without_faking_codec(data):
     obj={'Name':'Title','Path':path,'MediaSources':[{'Id':'s','Path':a,'SupportsDirectPlay':True}]}
     assert m.rewrite_metadata(obj,origin=ORIGIN,route='d',read_local=read_local,lookup=lambda _:None)
     src=obj['MediaSources'][0]
-    assert src['Name']=='115 | Movie.strm'
+    assert src['Name']=='Drive-115 - Movie.strm'
     assert 'Container' not in src and 'MediaStreams' not in src
 
 
