@@ -72,14 +72,14 @@ export function createTransferSection(options) {
           },
           {
             key: "auto_inbox_ai_prompt",
-            label: "AI 命名规则",
+            label: "AI 命名规则（暂存、手动、订阅）",
             type: "prompt-dialog",
             buttonLabel: "查看 / 修改 AI Prompt",
             restoreDefault: true,
             default: options.inboxNamingDefaultPrompt,
             cols: 12,
-            hint: "AI 先提取媒体身份与季集线索，再由 MoviePilot/TMDB 核验；随后整理 BT 版本标签和制作备注。无法核验或 AI 失败时保留原文件。",
-            show: (config) => config.organize_after_transfer && config.auto_inbox_enabled,
+            hint: "三个入口共用。已确认的媒体只分析版本和备注，每次最多 20 个文件。AI 不可用时，手动及订阅转存沿用 MP 命名，暂存目录保留原件待复核。",
+            show: enabled("organize_after_transfer"),
           },
           {
             key: "auto_inbox_interval_minutes",

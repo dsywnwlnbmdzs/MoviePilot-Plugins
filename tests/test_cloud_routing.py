@@ -13,6 +13,34 @@ class CloudRoutingTest(unittest.TestCase):
     def settings(self, **extra):
         return r.settings({"cloud_route_115_enabled": True, **extra}.get, "115")
 
+    def test_marvel_two_levels_and_existing_directories(self):
+        movie = NS(type="电影", title="超凡蜘蛛侠", year="2012", tmdb_id=1930,
+                   tmdb_info={"belongs_to_collection": {"id": 555, "name": "The Amazing Spider-Man Collection"}})
+        src = "超凡蜘蛛侠 (2012)/a.iso"
+        self.assertEqual(str(r.collection_path(movie, src)), "漫威（系列）/蜘蛛侠（系列）/" + src)
+        tree = {"/媒体/电影": ["漫威（系列）"], "/媒体/电影/漫威（系列）": ["蜘蛛侠 (系列)"],
+                "/媒体/电影/漫威（系列）/蜘蛛侠 (系列)": ["超凡蜘蛛侠 (2012) {tmdb-1930}"]}
+        target = r.resolve_relative(self.settings(), "/媒体", movie, "", src, None, lambda p: tree[str(p)])
+        self.assertEqual(str(target), "电影/漫威（系列）/蜘蛛侠 (系列)/超凡蜘蛛侠 (2012) {tmdb-1930}/a.iso")
+        tree["/媒体/电影/漫威（系列）"].append("蜘蛛侠（系列）")
+        with self.assertRaises(ValueError):
+            r.resolve_relative(self.settings(), "/媒体", movie, "", src, None, lambda p: tree[str(p)])
+
+    def test_marvel_standalone_and_exclusions(self):
+        src = "黑寡妇 (2021)/a.iso"
+        movie = NS(type="movie", original_title="Black Widow", year=2021, tmdb_id=497698)
+        self.assertEqual(str(r.collection_path(movie, src)), "漫威（系列）/" + src)
+        movie.genre_ids = [99]
+        self.assertEqual(str(r.collection_path(movie, src)), src)
+        for title in ("Hellboy", "The Batman", "Marvel Studios: Behind the Scenes"):
+            movie = NS(type="movie", original_title=title, year=2019, tmdb_id=123)
+            self.assertEqual(str(r.collection_path(movie, src)), src)
+        movie.tmdb_info = {"belongs_to_collection": {"id": 3, "name": "X-Men Collection"}}
+        movie.type = "tv"
+        self.assertEqual(str(r.collection_path(movie, src)), src)
+        movie.type = "movie"
+        self.assertEqual(str(r.collection_path(movie, "自定/" + src)), "自定/" + src)
+
     def test_legacy_opt_in(self):
         self.assertIsNone(r.settings({}.get, "115"))
 

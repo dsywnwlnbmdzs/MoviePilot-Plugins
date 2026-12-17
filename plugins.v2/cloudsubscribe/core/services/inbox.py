@@ -21,8 +21,7 @@ from ..media import recognize_media, tmdb_id_of
 from ..api.media_view import save_names, episode_inventory
 from ...utils.account_strm import DRIVE_NAMES, account_root, enabled, sign_path, playback_origin
 from ...utils.smart_strm import write_managed, output_name
-from .strm_naming import english_title
-from .inbox_naming import InboxNamer
+from .inbox_naming import InboxNamer, edition_english, verified_titles
 from ...utils.bt_naming import NamingRejected
 from ...utils.scan_lifecycle import InboxProgress
 from ...utils.smart_strm import MediaName
@@ -49,16 +48,6 @@ class IdentityMismatch(NamingRejected):
                 return "无法显示"
             return text[:96]
         self.comparison = f"AI「{display(supplied)}」，TMDB「{display(canonical)}」"
-
-
-def verified_titles(info):
-    """MP projects TMDB alternative titles and localized translations into names."""
-    names = [getattr(info, key, None) for key in ("title", "original_title", "en_title")]
-    raw = getattr(info, "tmdb_info", None) or {}
-    for aliases in (getattr(info, "names", None), raw.get("names") if isinstance(raw, dict) else None):
-        if isinstance(aliases, (tuple, list, set)):
-            names.extend(v for v in aliases if isinstance(v, str))
-    return names
 
 
 def verified_movie_year(info, year, source, identity):
@@ -91,7 +80,7 @@ def verified_movie_year(info, year, source, identity):
     return any(re.match(year + r"-[01][0-9]-[0-3][0-9](?:T|$)", str(date)) for date in dates)
 
 
-def media_target(owner, handler, candidate, subscriptions, identity, series_cache):
+def verified_identity(owner, candidate, identity, series_cache):
     """Recognize through MP, never invent a media identity or episode."""
     name = candidate.item.name
     tmdb_match = re.search(r"(?i)(?:\{|\[)tmdb(?:id)?[-:= ]+(\d+)(?:\}|\])", name)
@@ -152,15 +141,20 @@ def media_target(owner, handler, candidate, subscriptions, identity, series_cach
             series_cache[series_key] = deepcopy(info)
         except Exception:
             pass  # Non-copyable MP objects are verified separately.
+    return info, season, episode
+
+
+def media_target(owner, handler, candidate, subscriptions, identity, series_cache):
+    verified = verified_identity(owner, candidate, identity, series_cache)
+    if not verified:
+        return None
+    info, season, episode = verified
     matches = [sub for sub in subscriptions
                if tmdb_id_of(sub) == tmdb_id_of(info) and sub.type == info.type.value
                and (info.type != MediaType.TV or positive(sub.season) == season)]
     if len(matches) > 1:
         return None
     matched = matches[0] if matches else None
-    if not matched and not explicit_id and not year and info.type == MediaType.MOVIE:
-        # Film remakes with identical titles require year, explicit ID or a subscription.
-        return None
     target = matched or handler.build_transient_media_target({
         "tmdb_id": tmdb_id_of(info), "title": info.title, "year": info.year,
         "media_type": "tv" if info.type == MediaType.TV else "movie",
@@ -432,16 +426,7 @@ def run_inbox(owner):
                             str(media), target, info, candidate.item.name, season, episode, **route_kwargs)
                         target_dir = root_path(target_dir)
                         team = str(getattr(MetaInfo(candidate.item.name), "resource_team", "") or "")
-                        # Retain a verified alternative edition title when it is present in the file
-                        # and the canonical English title is not (e.g. a re-cut).
-                        original = english_title(info)
-                        alternate = identity["original_title"]
-                        stem = title_key(PurePosixPath(candidate.item.name).stem)
-                        if (info.type == MediaType.MOVIE and original and title_key(original) not in stem
-                                and title_key(alternate) in stem and exact_title(alternate, verified_titles(info))
-                                and re.search(r"[A-Za-z]", alternate) and alternate.isascii()):
-                            original = next(v for v in verified_titles(info)
-                                            if v and title_key(v) == title_key(alternate))
+                        original = edition_english(info, candidate.item.name, episode)
                         target_name, decision = namer.name(candidate.item.name, info, season, episode, team, identity, english=original)
                         cache[fp] = identity
                         stats["ai_named"] += int(decision == "ai_named")

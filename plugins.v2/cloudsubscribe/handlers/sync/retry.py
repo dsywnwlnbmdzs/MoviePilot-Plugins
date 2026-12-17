@@ -536,6 +536,8 @@ class HistoryRetryService(OwnerDelegator):
             season=season,
             episode=episode,
         )
+        from ...core.services.inbox_naming import transfer_name
+        target_name = transfer_name(self, mediainfo, source_name, target_name, season, episode)
         return {
             "subscribe": subscribe,
             "target_subscribe": target_subscribe,

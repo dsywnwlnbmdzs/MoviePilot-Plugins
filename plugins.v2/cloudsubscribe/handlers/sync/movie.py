@@ -586,6 +586,8 @@ class MovieSyncProcessor(OwnerDelegator):
                             save_dir, target_name = self._platform_target(
                                 self._CLOUD_MEDIA_ROOT, subscribe, mediainfo, file_name
                             )
+                            from ...core.services.inbox_naming import transfer_name
+                            target_name = transfer_name(self, mediainfo, file_name, target_name)
                             if is_upgrade and self._upgrade_mode == "coexist":
                                 target_name = self._coexist_target_name(
                                     target_name,

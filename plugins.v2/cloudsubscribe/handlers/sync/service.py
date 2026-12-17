@@ -768,6 +768,18 @@ class SyncHandler:
         items = list(matched_items or [])
         if not items:
             return []
+        # Both manual and scheduled episode transfers reach this point, before
+        # provider batching, history creation and companion subtitle naming.
+        from ...core.services.inbox_naming import transfer_names
+        sources = [(i, item["file"].get("name"), season, item["episode"])
+                   for i, item in enumerate(items)]
+        for i, name in transfer_names(self, mediainfo, sources).items():
+            item = items[i]
+            if item.get("is_upgrade") and self._upgrade_mode == "coexist":
+                name = self._coexist_target_name(
+                    name, item["file"]["name"], item["candidate_size"], item["file"].get("sha1") or ""
+                )
+            item["target_name"] = name
         batch_size = self._transfer_task_batch_size
         batch_count = (len(items) + batch_size - 1) // batch_size
         if batch_count > 1:
@@ -1972,6 +1984,7 @@ class SyncHandler:
             except Exception as target_err:
                 logger.debug(f"计算离线任务目标路径失败，将保留原始目录：{target_err}")
         if target_name:
+            target_name = context.get("bt_target_name") or target_name
             source_suffix = Path(display_name).suffix
             if source_suffix and not target_name.endswith(source_suffix):
                 target_name = f"{Path(target_name).stem}{source_suffix}"
@@ -2046,6 +2059,29 @@ class SyncHandler:
         contexts = [item for item in contexts if item.get("pending_key")]
         if not contexts:
             return set()
+        # Magnet packages are analyzed only after their actual file list is known.
+        if self._organize_after_transfer:
+            from ...core.services.inbox_naming import transfer_names
+            groups = {}
+            for i, entry in enumerate(contexts):
+                media = entry.get("mediainfo")
+                if not media or entry.get("prefix") == "magnet":
+                    continue
+                name = extract_ed2k_filename(str(entry.get("share_url") or ""))
+                files = (entry.get("resource") or {}).get("file_list")
+                if not name and isinstance(files, list) and len(files) == 1:
+                    name = str(files[0]).strip()
+                episodes = entry.get("target_episodes") or []
+                tv = media.type == MediaType.TV
+                if not name or (tv and len(episodes) != 1):
+                    continue
+                groups.setdefault(id(media), []).append(
+                    (i, name, entry.get("season") if tv else None, episodes[0] if tv else None)
+                )
+            for group in groups.values():
+                media = contexts[group[0][0]]["mediainfo"]
+                for i, name in transfer_names(self, media, group).items():
+                    contexts[i]["bt_target_name"] = name
         successful_keys: set[str] = set()
 
         for index, item in enumerate(contexts):
