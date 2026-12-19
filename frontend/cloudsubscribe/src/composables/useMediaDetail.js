@@ -285,7 +285,14 @@ export function useMediaDetail({ api, pluginId, pluginConfig, showMessage }) {
   function syncAvailableChannels(sources) {
     const list = normalizeChannels(sources)
     if (!list.length) return
+    const firstLoad = !availableChannels.value.length
     availableChannels.value = list
+    // An immediate search can open a card before the plugin options arrive.
+    if (firstLoad && detailVisible.value && !detailLoading.value) {
+      const first = list[0].key
+      activeChannelTab.value = first
+      if (!channelLoading.value[first] && !channelSearched.value[first]) searchChannel(first)
+    }
   }
 
   async function searchChannel(channelKey, force = false) {
@@ -382,7 +389,7 @@ export function useMediaDetail({ api, pluginId, pluginConfig, showMessage }) {
       }
     }
   }
-  async function openMediaDetail(item) {
+  async function openMediaDetail(item, requestedSeason) {
     abortAllActiveSearches()
     const key = getMediaCacheKey(item)
     const cached = mediaSearchMemoryCache.get(key)
@@ -410,10 +417,11 @@ export function useMediaDetail({ api, pluginId, pluginConfig, showMessage }) {
         const episodes = Array.isArray(season?.episodes) ? season.episodes : []
         return !episodes.length || episodes.some((episode) => !episode?.in_library)
       }) || seasons[0]
-    activeDetailSeason.value = defaultSeason?.season_number || 1
+    const selected = seasons.find((season) => Number(season.season_number) === requestedSeason)
+    activeDetailSeason.value = selected?.season_number || defaultSeason?.season_number || 1
     const firstChannel = availableChannels.value[0]?.key || ""
     activeChannelTab.value = firstChannel
-    if (firstChannel && !channelSearched.value[firstChannel]) {
+    if (firstChannel && !channelLoading.value[firstChannel] && !channelSearched.value[firstChannel]) {
       await searchChannel(firstChannel)
     }
   }

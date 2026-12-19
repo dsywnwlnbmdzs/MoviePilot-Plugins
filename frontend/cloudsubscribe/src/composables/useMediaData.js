@@ -40,7 +40,7 @@ export function useMediaData({ api, pluginId, showMessage }) {
     sort: "latest",
   })
 
-  let currentRecommendToken = 0
+  let listRequestToken = 0
   let nextPageDebounceTimer = null
   const recommendTabCache = new Map()
 
@@ -140,8 +140,10 @@ export function useMediaData({ api, pluginId, showMessage }) {
     } else {
       const cached = recommendTabCache.get(sourceName)
       if (!force && page === 1 && cached && Date.now() - cached.time < 15 * 60 * 1000) {
+        listRequestToken++
         mediaItems.value = [...cached.items]
         currentPage.value = cached.page
+        loadingMore.value = false
         hasMore.value = cached.hasMore
         loadingMedias.value = false
         return
@@ -153,7 +155,7 @@ export function useMediaData({ api, pluginId, showMessage }) {
       mediaItems.value = []
     }
 
-    const token = ++currentRecommendToken
+    const token = ++listRequestToken
     try {
       const res = await pluginApi.resource.recommend({
         source: sourceName,
@@ -161,7 +163,7 @@ export function useMediaData({ api, pluginId, showMessage }) {
         count: 24,
         ...(force ? { force: true } : {}),
       })
-      if (token !== currentRecommendToken) return
+      if (token !== listRequestToken) return
 
       if (res?.success !== false) {
         const newItems = prepareMediaItems(responseItems(res))
@@ -200,12 +202,12 @@ export function useMediaData({ api, pluginId, showMessage }) {
         hasMore.value = false
       }
     } catch (err) {
-      if (token === currentRecommendToken) {
+      if (token === listRequestToken) {
         showMessage(`请求失败: ${err.message || err}`, "error")
         hasMore.value = false
       }
     } finally {
-      if (token === currentRecommendToken) {
+      if (token === listRequestToken) {
         if (append) loadingMore.value = false
         else loadingMedias.value = false
       }
@@ -278,7 +280,9 @@ export function useMediaData({ api, pluginId, showMessage }) {
     return val
   }
 
-  async function performSearch(keyword) {
+  async function performSearch(keyword, mediaType = "") {
+    const token = ++listRequestToken
+    loadingMore.value = false
     loadingMedias.value = true
     hasMore.value = false
     mediaItems.value = []
@@ -286,22 +290,24 @@ export function useMediaData({ api, pluginId, showMessage }) {
     try {
       const result = await pluginApi.search.tmdb({
         title: keyword,
-        media_type: "",
+        media_type: mediaType,
       })
+      if (token !== listRequestToken) return
       if (result?.success !== false) {
         mediaItems.value = prepareMediaItems(responseItems(result))
+        return mediaItems.value
       } else {
         showMessage(result?.message || "搜索失败", "error")
       }
     } catch (err) {
-      showMessage(`搜索出错: ${err.message || err}`, "error")
+      if (token === listRequestToken) showMessage(`搜索出错: ${err.message || err}`, "error")
     } finally {
-      loadingMedias.value = false
-      hasMore.value = false
+      if (token === listRequestToken) loadingMedias.value = false
     }
   }
 
   function cleanupTimers() {
+    listRequestToken++
     if (sentinelObserver) {
       sentinelObserver.disconnect()
       sentinelObserver = null
