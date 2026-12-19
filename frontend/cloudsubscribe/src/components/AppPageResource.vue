@@ -1,5 +1,5 @@
 <template>
-  <div class="cloud-resource-page">
+  <div ref="pageRoot" class="cloud-resource-page">
     <TabsHeader
       v-if="!isHeaderTabInjected"
       :tabs="recommendTabs"
@@ -10,6 +10,25 @@
       @change="onTabChange"
       @toggle-filter="showFilterBar = !showFilterBar" />
 
+    <form class="cloud-title-search" role="search" aria-label="网盘资源" @submit.prevent="submitCloudTitle">
+      <input
+        ref="searchInputRef"
+        v-model="searchKeyword"
+        type="search"
+        enterkeyhint="search"
+        autocomplete="off"
+        maxlength="100"
+        aria-label="搜索网盘电影或剧集"
+        placeholder="输入电影或剧集名称"
+        @keydown.stop
+        @compositionstart="composing = true"
+        @compositionend="composing = false" />
+      <v-btn type="submit" variant="flat" color="primary" prepend-icon="mdi-magnify"
+        :disabled="!searchKeyword.trim()" :loading="searching">
+        搜网盘
+      </v-btn>
+    </form>
+
     <FilterBar
       v-model="mediaFilters"
       :visible="showFilterBar"
@@ -17,7 +36,7 @@
       :active-count="activeMediaFilterCount"
       @reset="resetMediaFilters" />
 
-    <div v-if="isSearchMode" class="search-tip-bar">
+    <div v-if="isSearchMode" class="search-tip-bar" aria-live="polite">
       <span>
         正在展示
         <strong>“{{ currentSearchText }}”</strong>
@@ -138,7 +157,7 @@
 </template>
 
 <script setup>
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue"
+import { computed, getCurrentInstance, nextTick, onMounted, onUnmounted, ref, watch } from "vue"
 import { useDisplay } from "vuetify"
 import TabsHeader from "./resource/TabsHeader.vue"
 import FilterBar from "./resource/FilterBar.vue"
@@ -168,6 +187,8 @@ const props = defineProps({
   navKey: { type: String, default: "resource" },
 })
 
+const pageRoot = ref(null)
+const hostRouter = getCurrentInstance()?.appContext.config.globalProperties.$router
 const pluginApi = createPluginApi(props.api, () => props.pluginId)
 const resourceApi = computed(() => props.api)
 const resourcePluginId = computed(() => props.pluginId)
@@ -284,6 +305,14 @@ const isMobile = computed(() => display.mobile?.value || display.smAndDown?.valu
 
 const activePluginConfig = ref({ cloud_drive: "115" })
 const searchInputRef = ref(null)
+let composing = false
+
+function submitCloudTitle() {
+  const keyword = searchKeyword.value.trim()
+  if (composing || !keyword || (searching.value && currentSearchText.value === keyword)) return
+  searchInputRef.value?.blur()
+  handleSearch(keyword)
+}
 
 const recommendTabs = [
   { value: "tmdb_trending", title: "流行趋势", icon: "mdi-fire" },
@@ -319,11 +348,17 @@ const {
 const {
   isSearchMode,
   currentSearchText,
+  searchKeyword,
+  searching,
+  handleSearch,
   exitSearchMode,
   setup: setupTopSearchInterceptor,
   cleanup: cleanupTopSearchInterceptor,
 } = useSearchIntercept({
   onSearch: performSearch,
+  router: hostRouter,
+  isActive: () => Boolean(pageRoot.value?.isConnected && pageRoot.value.getClientRects().length),
+  onMedia: (item, season) => openMediaDetail(item, season),
   onExit: () => {
     currentPage.value = 1
     hasMore.value = true
@@ -638,6 +673,7 @@ const filteredMediaItems = computed(() => filterMediaItems(isSearchMode.value))
 function onTabChange(val) {
   const wasSearchMode = isSearchMode.value
   isSearchMode.value = false
+  searchKeyword.value = ""
   changeMediaTab(val, wasSearchMode)
 }
 
@@ -819,6 +855,7 @@ async function loadPluginConfig() {
 }
 
 function handleGlobalKeydown(e) {
+  if (!pageRoot.value?.getClientRects().length || document.querySelector(".v-overlay--active")) return
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
     e.preventDefault()
     searchInputRef.value?.focus?.()
@@ -985,14 +1022,31 @@ onUnmounted(() => {
   margin: 2px 0 0 0;
 }
 
-.header-search {
-  flex-grow: 1;
-  max-width: 480px;
-  min-width: 280px;
+.cloud-title-search {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  margin-block: 6px;
 }
 
-.search-input {
-  border-radius: 12px;
+.cloud-title-search input {
+  min-width: 0;
+  padding: 8px 12px;
+  font-size: 16px;
+  border: 1px solid rgba(var(--v-theme-on-surface), 0.25);
+  border-radius: 10px;
+  background: rgb(var(--v-theme-surface));
+  color: rgb(var(--v-theme-on-surface));
+}
+
+.cloud-title-search input:focus {
+  outline: 2px solid rgb(var(--v-theme-primary));
+}
+
+.search-tip-bar > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .search-tip-bar {
